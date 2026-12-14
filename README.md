@@ -2,6 +2,10 @@
 
 Built upon single-stage [PV-Ground](https://github.com/AaNnWwTt/PV-Ground), this repository implements symmetry-equivariant multi-view 3D box consensus distillation (`L_box`) for **ScanRefer** and **NR3D** with zero extra inference overhead.
 
+![Qualitative Comparison under Chirality Word Swap and Scene Mirroring](assets/chirality_comparison.png)
+
+*Qualitative comparison on NR3D validation scenes under chirality word swapping (`left` ↔ `right`) and horizontal scene mirroring ($x \to -x$). Both PV-Ground and Ours accurately localize the target in the original scene; after mirroring, PV-Ground shifts to a same-category distractor, whereas Ours consistently grounds the mirrored target.*
+
 ---
 
 ## 1. Installation
