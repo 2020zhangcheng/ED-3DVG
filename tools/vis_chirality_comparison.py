@@ -841,38 +841,42 @@ def _render_case_quad(case, align_mats, mesh_dir, width=1200, height=760):
     look_mirr = look_orig.copy()
     look_mirr[0] = -look_mirr[0]
 
-    RED = [0.91, 0.09, 0.09]
+    BLUE = [0.10, 0.40, 0.94]
     GREEN = [0.08, 0.76, 0.18]
+    RED = [0.91, 0.09, 0.09]
+
+    def _pred_color(iou):
+        return GREEN if iou >= 0.50 else RED
 
     img_orig_pv = _render_scene_view(
         mesh_orig,
         [
-            (case['orig_gt_box'], GREEN, 0.017, 0.0),
-            (case['pv_clean_box'], RED, 0.017, 0.011),
+            (case['orig_gt_box'], BLUE, 0.017, 0.0),
+            (case['pv_clean_box'], _pred_color(case['pv_clean_iou']), 0.017, 0.011),
         ],
         eye_orig, look_orig, width=width, height=height,
     )
     img_orig_ours = _render_scene_view(
         mesh_orig,
         [
-            (case['orig_gt_box'], GREEN, 0.017, 0.0),
-            (case['ours_clean_box'], RED, 0.017, 0.011),
+            (case['orig_gt_box'], BLUE, 0.017, 0.0),
+            (case['ours_clean_box'], _pred_color(case['ours_clean_iou']), 0.017, 0.011),
         ],
         eye_orig, look_orig, width=width, height=height,
     )
     img_mirr_pv = _render_scene_view(
         mesh_mirr,
         [
-            (case['mirr_gt_box'], GREEN, 0.018, 0.0),
-            (case['pv_mirr_box'], RED, 0.018, 0.008),
+            (case['mirr_gt_box'], BLUE, 0.018, 0.0),
+            (case['pv_mirr_box'], _pred_color(case['pv_mirr_iou']), 0.018, 0.008),
         ],
         eye_mirr, look_mirr, width=width, height=height,
     )
     img_mirr_ours = _render_scene_view(
         mesh_mirr,
         [
-            (case['mirr_gt_box'], GREEN, 0.017, 0.0),
-            (case['ours_mirr_box'], RED, 0.017, 0.011),
+            (case['mirr_gt_box'], BLUE, 0.017, 0.0),
+            (case['ours_mirr_box'], _pred_color(case['ours_mirr_iou']), 0.017, 0.011),
         ],
         eye_mirr, look_mirr, width=width, height=height,
     )
@@ -1010,13 +1014,15 @@ def _compose_figure(rendered_rows, cases, out_png, out_pdf):
     # Top-right legend with large, crisp 9-edge 3D wireframe cubes
     ax_leg = fig.add_subplot(gs[0, 4])
     ax_leg.set_aspect('equal')
-    ax_leg.set_xlim(0.0, 6.2)
+    ax_leg.set_xlim(0.0, 7.6)
     ax_leg.set_ylim(0.0, 1.15)
     ax_leg.axis('off')
-    _draw_wireframe_cube_icon(ax_leg, 0.42, 0.46, 0.66, '#14A82E', lw=2.4)
-    ax_leg.text(1.02, 0.48, ': GT Box', va='center', ha='left', fontsize=14.8, fontfamily='serif', color='#111111')
-    _draw_wireframe_cube_icon(ax_leg, 2.75, 0.46, 0.66, '#E01B1B', lw=2.4)
-    ax_leg.text(3.35, 0.48, ': Pred Box', va='center', ha='left', fontsize=14.8, fontfamily='serif', color='#111111')
+    _draw_wireframe_cube_icon(ax_leg, 0.35, 0.46, 0.60, '#1A66F0', lw=2.3)
+    ax_leg.text(0.86, 0.48, ': GT', va='center', ha='left', fontsize=14.0, fontfamily='serif', color='#111111')
+    _draw_wireframe_cube_icon(ax_leg, 2.10, 0.46, 0.60, '#14A82E', lw=2.3)
+    ax_leg.text(2.61, 0.48, ': Correct', va='center', ha='left', fontsize=14.0, fontfamily='serif', color='#111111')
+    _draw_wireframe_cube_icon(ax_leg, 4.75, 0.46, 0.60, '#E01B1B', lw=2.3)
+    ax_leg.text(5.26, 0.48, ': Wrong', va='center', ha='left', fontsize=14.0, fontfamily='serif', color='#111111')
 
     text_axes = []
     for ri, (imgs, case) in enumerate(zip(rendered_rows, cases)):
