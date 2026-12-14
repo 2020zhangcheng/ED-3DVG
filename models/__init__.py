@@ -4,10 +4,12 @@
 # Licensed under CC-BY-NC [see LICENSE for details]
 # All Rights Reserved.
 # ------------------------------------------------------------------------
+from .mcln import MCLN
 from .pv_ground import PVGround
 
 from .losses import HungarianMatcher, SetCriterion, compute_hungarian_loss
 
 __all__ = [
-    'PVGround', 'HungarianMatcher', 'SetCriterion', 'compute_hungarian_loss',
+    'MCLN', 'PVGround', 'HungarianMatcher', 'SetCriterion',
+    'compute_hungarian_loss',
 ]

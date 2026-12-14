@@ -75,9 +75,12 @@ class PVGround(nn.Module):
         self.backbone_net = pv_backbone(model_cfg)
 
         if input_feature_dim == 3 and pointnet_ckpt is not None:
-            self.backbone_net.load_state_dict(torch.load(
-                pointnet_ckpt
-            ), strict=False)
+            state = torch.load(
+                pointnet_ckpt, map_location='cpu', weights_only=False
+            )
+            if isinstance(state, dict) and 'model' in state:
+                state = state['model']
+            self.backbone_net.load_state_dict(state, strict=False)
 
         t_type = f'{data_path}roberta-base/'
         self.tokenizer = RobertaTokenizerFast.from_pretrained(t_type, local_files_only=True)

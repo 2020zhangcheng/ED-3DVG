@@ -60,44 +60,45 @@ data/
 
 ---
 
-## 3. Training
+## 3. Training & Post-Training
 
-- **ScanRefer** (dual-view symmetry-equivariant `box_only` consensus fine-tuning):
+### Stage 1: Full Training from Scratch (Original Single-View Augmentation)
+- **MCLN (ScanRefer / NR3D)**:
 ```bash
-CUDA_VISIBLE_DEVICES=0 EXP=PVGround_boxonly_6ep \
-INIT_CKPT=./data/PV-Ground_ScanRefer_single.pth \
-BATCH_SIZE=8 MAX_EPOCH=6 VAL_FREQ=1 SAVE_FREQ=1 \
-DUAL_VIEW=1 CONS_TYPE=box_only W_BOX_CONS=0.5 CAND_SCORE_TEMP=0.2 \
-bash tools/train_scanrefer_single.sh
+CUDA_VISIBLE_DEVICES=0,1 BATCH_SIZE=10 ACCUM_STEPS=2 bash tools/train_mcln.sh
+DATASET=nr3d CUDA_VISIBLE_DEVICES=0,1 BATCH_SIZE=10 ACCUM_STEPS=2 bash tools/train_mcln.sh
+```
+- **PVGround (ScanRefer / NR3D)**:
+```bash
+CUDA_VISIBLE_DEVICES=0,1 BATCH_SIZE=10 ACCUM_STEPS=2 bash tools/train_pvground.sh
+DATASET=nr3d CUDA_VISIBLE_DEVICES=0,1 BATCH_SIZE=10 ACCUM_STEPS=2 bash tools/train_pvground.sh
 ```
 
-- **NR3D**:
+### Stage 2: Dual-View Consensus Post-Training
+- **MCLN (ScanRefer / NR3D)**:
 ```bash
-CUDA_VISIBLE_DEVICES=0 EXP=PVGround_nr3d_boxonly_6ep \
-INIT_CKPT=./data/PV-Ground_NR3D_single.pth \
-BATCH_SIZE=8 MAX_EPOCH=6 \
-DUAL_VIEW=1 W_BOX_CONS=0.5 CAND_SCORE_TEMP=0.2 \
-bash tools/train_nr3d.sh
+CUDA_VISIBLE_DEVICES=0,1 INIT_CKPT=./data/MCLN_ScanRefer_single.pth bash tools/posttrain_mcln.sh
+DATASET=nr3d CUDA_VISIBLE_DEVICES=0,1 INIT_CKPT=./data/MCLN_NR3D_single.pth bash tools/posttrain_mcln.sh
+```
+- **PVGround (ScanRefer / NR3D)**:
+```bash
+CUDA_VISIBLE_DEVICES=0,1 bash tools/posttrain_pvground.sh
+DATASET=nr3d CUDA_VISIBLE_DEVICES=0,1 bash tools/posttrain_pvground.sh
 ```
 
 ---
 
 ## 4. Evaluation
 
-- **ScanRefer**:
+- **MCLN (ScanRefer / NR3D)**:
 ```bash
-bash tools/test_scanrefer_single.sh
+CKPT=./logs/scanrefer/<exp>/<ts>/ckpt_epoch_last.pth bash tools/test_mcln.sh
+DATASET=nr3d CKPT=./logs/nr3d/<exp>/<ts>/ckpt_epoch_last.pth bash tools/test_mcln.sh
 ```
-Or evaluate a custom checkpoint:
+- **PVGround (ScanRefer / NR3D)**:
 ```bash
-EXTRA_ARGS="--checkpoint_path ./logs/scanrefer/<exp>/<ts>/ckpt_epoch_5.pth --batch_size 8" \
-bash tools/test_scanrefer_single.sh
-```
-
-- **NR3D**:
-```bash
-EXTRA_ARGS="--dataset nr3d --test_dataset nr3d --checkpoint_path ./data/PV-Ground_NR3D_single.pth --batch_size 8" \
-bash tools/test_scanrefer_single.sh
+bash tools/test_pvground.sh
+DATASET=nr3d bash tools/test_pvground.sh
 ```
 
 ---

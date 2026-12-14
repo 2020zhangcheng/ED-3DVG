@@ -897,6 +897,7 @@ def compute_hungarian_loss(end_points, num_decoder_layers, set_criterion,
         ) + 10 * loss_mask + 2 * loss_dice
         + 5 * sp_loss_mask + sp_loss_dice + 10 * corresponding_loss_mask + 2 * corresponding_loss_dice
         + 10 * adaptive_weight_loss_mask + 2 * adaptive_weight_loss_dice
+        + 8 * query_points_generation_loss
     )
     end_points['loss_ce'] = loss_ce
     end_points['loss_bbox'] = loss_bbox

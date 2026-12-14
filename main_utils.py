@@ -29,9 +29,9 @@ from torch.nn.parallel import DistributedDataParallel
 
 from models import HungarianMatcher, SetCriterion, compute_hungarian_loss
 from models.losses.dualview import (
-    box_only_consensus_loss,
-    build_box_only_consensus,
-    extract_box_only_view,
+    build_dual_cons,
+    dual_cons_loss,
+    extract_dual_cons_view,
 )
 from utils import get_scheduler, setup_logger
 
@@ -81,19 +81,24 @@ def parse_option():
     parser.add_argument('--bucket_c_exact_d4', action='store_true')
     parser.add_argument('--scale_jitter', type=float, default=0.02)
     parser.add_argument('--color_aug_v2', action='store_true')
+    parser.add_argument('--standard_aug', action='store_true',
+                        help='use official MCLN/EDA single-view augmentation without dual-view bucket transforms')
 
-    # Dual-view box_only consensus
+    # Dual-view minimal consensus (Where: 3D box ReLU + Which: target Cosine ReLU)
     parser.add_argument('--dual_view', action='store_true')
     parser.add_argument('--consistency_weight', type=float, default=0.5)
-    parser.add_argument('--cons_type', default='box_only',
-                        choices=['box_only'])
     parser.add_argument('--cand_score_temp', type=float, default=0.2,
                         help='temperature on margin difference for view weight alpha')
-    parser.add_argument('--w_box_cons', type=float, default=0.5,
-                        help='weight for 3D box equivariant consensus')
+    parser.add_argument('--w_box_cons', type=float, default=1.0,
+                        help='weight for 3D box equivariant consensus (scaled by ReLU IoU gap)')
+    parser.add_argument('--w_id_sem', type=float, default=1.0,
+                        help='weight for target-only semantic Cosine consensus (scaled by ReLU positive-token score gain)')
     parser.add_argument('--pos_thr', type=float, default=0.5, help='IoU threshold for target query match')
     parser.add_argument('--neg_thr', type=float, default=0.25, help='IoU threshold below which queries are outside target')
     parser.add_argument('--cons_warmup_frac', type=float, default=0.2)
+    parser.add_argument('--cons_schedule', type=str, default='cosine',
+                        choices=['cosine', 'constant'],
+                        help='schedule for consistency weight after warmup (cosine decays to 0 by lr_decay_epochs[0], or max_epoch if unset)')
     parser.add_argument('--ema_decay', type=float, default=0.996,
                         help='EMA momentum for teacher model')
     parser.add_argument('--ema_gate_iou', type=float, default=0.5,
@@ -160,23 +165,63 @@ def parse_option():
 
     return args
 
+def _align_state_dict_prefix(model, state_dict):
+    """Align DDP ``module.`` prefix between checkpoint and target model."""
+    model_keys = list(model.state_dict().keys())
+    state_keys = list(state_dict.keys())
+    if not model_keys or not state_keys:
+        return state_dict
+    model_has_mod = any(k.startswith('module.') for k in model_keys)
+    state_has_mod = any(k.startswith('module.') for k in state_keys)
+    if state_has_mod and not model_has_mod:
+        return {
+            (k[7:] if k.startswith('module.') else k): v
+            for k, v in state_dict.items()
+        }
+    if not state_has_mod and model_has_mod:
+        return {
+            (k if k.startswith('module.') else f'module.{k}'): v
+            for k, v in state_dict.items()
+        }
+    return state_dict
+
+
 # BRIEF load checkpoint.
 def _load_state_dict(args, model, state_dict, tag=''):
-    """``load_state_dict`` that also reports how many keys actually matched."""
-    model_keys = set(model.state_dict().keys())
-    state_keys = set(state_dict.keys())
+    """``load_state_dict`` that aligns prefixes and reports matched/mismatched keys."""
+    state_dict = _align_state_dict_prefix(model, state_dict)
+    model_sd = model.state_dict()
+    model_keys = set(model_sd.keys())
+
+    shape_mismatch = []
+    filtered_state = {}
+    for k, v in state_dict.items():
+        if k in model_sd and hasattr(v, 'shape') and v.shape != model_sd[k].shape:
+            shape_mismatch.append((k, tuple(v.shape), tuple(model_sd[k].shape)))
+        else:
+            filtered_state[k] = v
+
+    state_keys = set(filtered_state.keys())
     matched = len(model_keys & state_keys)
-    missing = sorted(model_keys - state_keys)
-    unexpected = sorted(state_keys - model_keys)
-    missing = [k for k in missing if 'position_ids' not in k]
-    unexpected = [k for k in unexpected if 'position_ids' not in k]
-    model.load_state_dict(state_dict, strict=False)
+    missing = sorted(
+        k for k in (model_keys - state_keys) if 'position_ids' not in k
+    )
+    unexpected = sorted(
+        k for k in (state_keys - model_keys) if 'position_ids' not in k
+    )
+    model.load_state_dict(filtered_state, strict=False)
     print(f"=> loaded {tag}'{args.checkpoint_path}' "
-          f"({matched} matched, {len(missing)} missing, {len(unexpected)} unexpected)")
+          f"({matched} matched, {len(missing)} missing, "
+          f"{len(unexpected)} unexpected, {len(shape_mismatch)} shape_mismatch)")
+    if shape_mismatch:
+        print(f'   [WARN] shape mismatches ({len(shape_mismatch)}): {shape_mismatch[:6]}')
     if missing and len(missing) <= 12:
         print(f'   missing keys: {missing}')
     if unexpected and len(unexpected) <= 12:
         print(f'   unexpected keys: {unexpected}')
+    if any('cross_d' in k or 'box_embeddings' in k for k in unexpected):
+        print('   [WARN] checkpoint appears to be a two-stage (butd=True) checkpoint; '
+              'this codebase only supports single-stage (butd=False) models.')
     return matched
 
 
@@ -188,7 +233,12 @@ def load_checkpoint(args, model, optimizer, scheduler):
     print("=> loading checkpoint '{}'".format(args.checkpoint_path))
     checkpoint = torch.load(args.checkpoint_path, map_location='cpu', weights_only=False)
 
-    state = checkpoint['model']
+    if isinstance(checkpoint, dict) and 'model' in checkpoint:
+        state = checkpoint['model']
+    elif isinstance(checkpoint, dict) and 'state_dict' in checkpoint:
+        state = checkpoint['state_dict']
+    else:
+        state = checkpoint
     _load_state_dict(args, model, state, tag='')
 
     if getattr(args, 'resume', False) and not args.eval:
@@ -341,6 +391,87 @@ def split_view_batch(batch, half):
             val[:, 0] -= half
             second[key] = val
     return first, second
+
+
+def select_view_subset(batch, indices):
+    """Select an ordered subset of samples and re-index sparse point/voxel rows."""
+    n = int(batch.get('batch_size', batch['point_clouds'].shape[0]))
+    m = len(indices)
+    idx_np = np.asarray(indices, dtype=np.int64)
+    old_to_new = np.full(n, -1, dtype=np.int64)
+    if m > 0:
+        old_to_new[idx_np] = np.arange(m, dtype=np.int64)
+
+    def _filter_sparse(val):
+        if torch.is_tensor(val):
+            o2n = torch.as_tensor(old_to_new, device=val.device, dtype=torch.long)
+            new_col = o2n[val[:, 0].long()]
+            mask = new_col >= 0
+            out_v = val[mask].clone()
+            out_v[:, 0] = new_col[mask].to(out_v.dtype)
+            return out_v, mask
+        new_col = old_to_new[val[:, 0].astype(np.int64)]
+        mask = new_col >= 0
+        out_v = val[mask].copy()
+        out_v[:, 0] = new_col[mask].astype(out_v.dtype)
+        return out_v, mask
+
+    vox_mask = None
+    filtered_coords = None
+    if batch.get('voxel_coords') is not None:
+        filtered_coords, vox_mask = _filter_sparse(batch['voxel_coords'])
+
+    pts_mask = None
+    filtered_pts = None
+    if batch.get('points') is not None:
+        filtered_pts, pts_mask = _filter_sparse(batch['points'])
+
+    out = {}
+    for key, val in batch.items():
+        if key == 'voxel_coords' and filtered_coords is not None:
+            out[key] = filtered_coords
+            continue
+        if key in ('voxels', 'voxel_num_points') and vox_mask is not None:
+            out[key] = val[vox_mask]
+            continue
+        if key == 'points' and filtered_pts is not None:
+            out[key] = filtered_pts
+            continue
+
+        if torch.is_tensor(val) and val.ndim > 0 and val.shape[0] == n:
+            idx_t = torch.as_tensor(idx_np, device=val.device, dtype=torch.long)
+            out[key] = val[idx_t]
+        elif isinstance(val, np.ndarray) and val.ndim > 0 and val.shape[0] == n:
+            out[key] = val[idx_np]
+        elif isinstance(val, (list, tuple)) and len(val) == n:
+            sliced = [val[i] for i in indices]
+            out[key] = tuple(sliced) if isinstance(val, tuple) else sliced
+        else:
+            out[key] = val
+
+    out['batch_size'] = m
+    return out
+
+
+def _expand_cons_ref(cons_ref, keep_idx, half):
+    """Scatter teacher consensus from K filtered samples back onto full half-batch."""
+    if len(keep_idx) == half and keep_idx == list(range(half)):
+        return cons_ref
+    expanded = {}
+    idx_t = None
+    for k, v in cons_ref.items():
+        if v is None:
+            expanded[k] = None
+            continue
+        buf = torch.zeros(
+            (half,) + tuple(v.shape[1:]), dtype=v.dtype, device=v.device
+        )
+        if len(keep_idx) > 0:
+            if idx_t is None or idx_t.device != v.device:
+                idx_t = torch.as_tensor(keep_idx, device=v.device, dtype=torch.long)
+            buf[idx_t] = v
+        expanded[k] = buf
+    return expanded
 
 
 class BaseTrainTester:
@@ -608,7 +739,8 @@ class BaseTrainTester:
         model = DistributedDataParallel(
             model, device_ids=[args.local_rank],
             output_device=args.local_rank,
-            broadcast_buffers=False, find_unused_parameters=False
+            broadcast_buffers=False,
+            find_unused_parameters=(args.model == 'MCLN'),
         )
 
         # Check for a checkpoint
@@ -814,8 +946,25 @@ class BaseTrainTester:
             if ema_model is None:
                 raise ValueError('dual_view requires an initialized ema_model')
         iters_per_epoch = max(1, len(train_loader))
-        total_iters = max(1, iters_per_epoch * max(1, args.max_epoch))
-        cons_warm = max(1, int(getattr(args, 'cons_warmup_frac', 0.2) * total_iters))
+        decay_epochs = [
+            int(e) for e in (getattr(args, 'lr_decay_epochs', None) or [])
+            if int(e) > 0
+        ]
+        cons_schedule = getattr(args, 'cons_schedule', 'cosine')
+        if cons_schedule == 'cosine' and decay_epochs:
+            cons_end_epoch = min(max(1, args.max_epoch), min(decay_epochs))
+        else:
+            cons_end_epoch = max(1, args.max_epoch)
+        cons_total = max(1, iters_per_epoch * cons_end_epoch)
+        cons_warm = max(1, int(getattr(args, 'cons_warmup_frac', 0.2) * cons_total))
+
+        ema_params = stu_params = ema_bufs = stu_bufs = None
+        if ema_model is not None:
+            src_model = model.module if hasattr(model, 'module') else model
+            ema_params = list(ema_model.parameters())
+            stu_params = list(src_model.parameters())
+            ema_bufs = list(ema_model.buffers())
+            stu_bufs = list(src_model.buffers())
 
         for batch_idx, batch_data in enumerate(train_loader):
             batch_data = self._to_gpu(batch_data)
@@ -825,7 +974,9 @@ class BaseTrainTester:
 
             if dual:
                 clean, augmented = split_view_batch(
-                    batch_data, int(batch_data['batch_size']) // 2)
+                    batch_data,
+                    int(batch_data.get('batch_size', batch_data['point_clouds'].shape[0])) // 2,
+                )
                 halves = (clean, augmented)
                 views = (0, 1)
                 micro_batches = [halves[0], halves[1]]
@@ -833,8 +984,23 @@ class BaseTrainTester:
                 views = (1,)
                 micro_batches = [batch_data]
 
+            global_it = (epoch - 1) * iters_per_epoch + batch_idx + 1
+            if not dual or consistency_weight <= 0.0:
+                cur_lam = 0.0
+            elif global_it <= cons_warm:
+                cur_lam = consistency_weight * (global_it / cons_warm)
+            elif cons_schedule == 'cosine':
+                if global_it >= cons_total:
+                    cur_lam = 0.0
+                else:
+                    rem = max(1, cons_total - cons_warm)
+                    progress = min(1.0, (global_it - cons_warm) / rem)
+                    cur_lam = consistency_weight * 0.5 * (1.0 + math.cos(math.pi * progress))
+            else:
+                cur_lam = consistency_weight
+
             ema_ref = None
-            if dual:
+            if dual and cur_lam > 0.0:
                 tea_pos_thr = float(getattr(args, 'pos_thr', 0.5))
                 tea_neg_thr = float(getattr(args, 'neg_thr', 0.25))
                 tea_gate_iou = float(getattr(args, 'ema_gate_iou', 0.5))
@@ -844,74 +1010,92 @@ class BaseTrainTester:
                     'pron_positive_map', 'rel_positive_map',
                     'other_entity_map', 'dual_sym_op',
                 )
-                with torch.no_grad():
-                    ema_in0 = self._get_inputs(halves[0])
-                    with torch.amp.autocast('cuda', enabled=use_amp):
-                        tea_pts0 = ema_model(ema_in0)
-                    for k in tea_keys:
-                        if k in halves[0]:
-                            tea_pts0[k] = halves[0][k]
+                half = int(batch_data.get('batch_size', batch_data['point_clouds'].shape[0])) // 2
+                dsets_all = batch_data.get('anno_dataset')
+                if isinstance(dsets_all, (list, tuple)):
+                    keep_idx = [i for i in range(half) if dsets_all[i] != 'scannet']
+                else:
+                    keep_idx = list(range(half))
 
-                    def _attach_tea_matcher(tea_pts, batch_v):
-                        tgt_v = [
-                            {
-                                "labels": batch_v['sem_cls_label'][b, batch_v['box_label_mask'][b].bool()],
-                                "boxes": torch.cat([
-                                    batch_v['center_label'][b, batch_v['box_label_mask'][b].bool()],
-                                    batch_v['size_gts'][b, batch_v['box_label_mask'][b].bool()],
+                if len(keep_idx) > 0:
+                    k_cnt = len(keep_idx)
+                    tea_idx = keep_idx + [i + half for i in keep_idx]
+                    with torch.no_grad():
+                        tea_batch = select_view_subset(batch_data, tea_idx)
+                        tea_in = self._get_inputs(tea_batch)
+                        with torch.amp.autocast('cuda', enabled=use_amp):
+                            tea_pts = ema_model(tea_in)
+
+                        def _prep_tea_view(start, end):
+                            vp = {}
+                            for k in (
+                                'last_center', 'last_pred_size', 'last_sem_cls_scores',
+                                'last_proj_queries', 'proj_tokens', 'last_pred_masks',
+                            ):
+                                if k in tea_pts:
+                                    vp[k] = tea_pts[k][start:end]
+                            for k in tea_keys:
+                                if k in tea_batch:
+                                    vp[k] = tea_batch[k][start:end]
+                            tgt_v = [
+                                {
+                                    "labels": tea_batch['sem_cls_label'][
+                                        start + b, tea_batch['box_label_mask'][start + b].bool()
+                                    ],
+                                    "boxes": torch.cat([
+                                        tea_batch['center_label'][
+                                            start + b, tea_batch['box_label_mask'][start + b].bool()
+                                        ],
+                                        tea_batch['size_gts'][
+                                            start + b, tea_batch['box_label_mask'][start + b].bool()
+                                        ],
+                                    ], dim=-1),
+                                    "masks": tea_batch['gt_masks'][
+                                        start + b, tea_batch['box_label_mask'][start + b].bool()
+                                    ],
+                                    "positive_map": tea_batch['positive_map'][
+                                        start + b, tea_batch['box_label_mask'][start + b].bool()
+                                    ],
+                                }
+                                for b in range(end - start)
+                            ]
+                            out_v = {
+                                "pred_logits": vp['last_sem_cls_scores'],
+                                "pred_boxes": torch.cat([
+                                    vp['last_center'],
+                                    vp['last_pred_size'].clamp(min=1e-6),
                                 ], dim=-1),
-                                "masks": batch_v['gt_masks'][b, batch_v['box_label_mask'][b].bool()],
-                                "positive_map": batch_v['positive_map'][b, batch_v['box_label_mask'][b].bool()],
+                                "pred_masks": vp['last_pred_masks'],
+                                "superpoints": tea_batch['superpoint'][start:end],
                             }
-                            for b in range(batch_v['box_label_mask'].shape[0])
-                        ]
-                        out_v = {
-                            "pred_logits": tea_pts['last_sem_cls_scores'],
-                            "pred_boxes": torch.cat([
-                                tea_pts['last_center'],
-                                tea_pts['last_pred_size'].clamp(min=1e-6),
-                            ], dim=-1),
-                            "pred_masks": tea_pts['last_pred_masks'],
-                            "superpoints": batch_v['superpoint'],
-                        }
-                        tea_pts['last_match_indices'] = set_criterion.matcher(out_v, tgt_v)
+                            vp['last_match_indices'] = set_criterion.matcher(out_v, tgt_v)
+                            return vp
 
-                    _attach_tea_matcher(tea_pts0, halves[0])
-                    bv0 = extract_box_only_view(
-                        tea_pts0,
-                        neg_iou_thresh=tea_neg_thr,
-                        pos_thr=tea_pos_thr,
-                        is_teacher=True,
-                    )
-                    del tea_pts0
+                        tea_pts0 = _prep_tea_view(0, k_cnt)
+                        bv0 = extract_dual_cons_view(
+                            tea_pts0,
+                            neg_iou_thresh=tea_neg_thr,
+                            pos_thr=tea_pos_thr,
+                            is_teacher=True,
+                        )
+                        del tea_pts0
 
-                    ema_in1 = self._get_inputs(halves[1])
-                    with torch.amp.autocast('cuda', enabled=use_amp):
-                        tea_pts1 = ema_model(ema_in1)
-                    for k in tea_keys:
-                        if k in halves[1]:
-                            tea_pts1[k] = halves[1][k]
-                    _attach_tea_matcher(tea_pts1, halves[1])
-                    bv1 = extract_box_only_view(
-                        tea_pts1,
-                        neg_iou_thresh=tea_neg_thr,
-                        pos_thr=tea_pos_thr,
-                        is_teacher=True,
-                    )
-                    del tea_pts1
+                        tea_pts1 = _prep_tea_view(k_cnt, 2 * k_cnt)
+                        bv1 = extract_dual_cons_view(
+                            tea_pts1,
+                            neg_iou_thresh=tea_neg_thr,
+                            pos_thr=tea_pos_thr,
+                            is_teacher=True,
+                        )
+                        del tea_pts1, tea_pts, tea_in, tea_batch
 
-                    usable_both = bv0['usable'] & bv1['usable']
-                    dsets_t = halves[0].get('anno_dataset')
-                    if isinstance(dsets_t, (list, tuple)):
-                        keep_t = torch.tensor(
-                            [d != 'scannet' for d in dsets_t],
-                            device=usable_both.device, dtype=torch.bool)
-                        usable_both = usable_both & keep_t
-                    ema_ref = build_box_only_consensus(
-                        bv0, bv1, usable_both,
-                        margin_temp=cand_t,
-                        gate_iou=tea_gate_iou,
-                    )
+                        usable_k = bv0['usable'] & bv1['usable']
+                        ema_ref_k = build_dual_cons(
+                            bv0, bv1, usable_k,
+                            margin_temp=cand_t,
+                            gate_iou=tea_gate_iou,
+                        )
+                        ema_ref = _expand_cons_ref(ema_ref_k, keep_idx, half)
             end_points = None
             for step, micro_batch in enumerate(micro_batches):
                 last_micro = (step == len(micro_batches) - 1) and sync_grads
@@ -924,6 +1108,9 @@ class BaseTrainTester:
                     )
                     cons = None
                     if dual:
+                        stat_dict[f'loss_view{views[step]}'] = stat_dict.get(
+                            f'loss_view{views[step]}', 0) + loss.detach()
+                    if dual and ema_ref is not None:
                         dsets = micro_batch.get('anno_dataset')
                         dev = view_points['last_center'].device
                         keep_sample = None
@@ -932,8 +1119,10 @@ class BaseTrainTester:
                                 [d != 'scannet' for d in dsets],
                                 device=dev, dtype=torch.bool)
 
+                        w_box = float(getattr(args, 'w_box_cons', 1.0))
+                        w_id_sem = float(getattr(args, 'w_id_sem', 1.0))
                         n_views_f = float(len(micro_batches))
-                        stu_b = extract_box_only_view(
+                        stu_b = extract_dual_cons_view(
                             view_points,
                             neg_iou_thresh=getattr(args, 'neg_thr', 0.25),
                             pos_thr=getattr(args, 'pos_thr', 0.5),
@@ -942,24 +1131,58 @@ class BaseTrainTester:
                         stu_usable = stu_b['usable']
                         if keep_sample is not None:
                             stu_usable = stu_usable & keep_sample
-                        v_box = stu_usable & ema_ref['hit_box']
-                        l_box = box_only_consensus_loss(
-                            stu_b, ema_ref, v_box, view_idx=views[step],
+                        base_mask = ema_ref['usable_base'].float()
+                        base_denom = base_mask.sum().clamp(min=1.0)
+                        cons, diag = dual_cons_loss(
+                            stu_b, ema_ref, stu_usable,
+                            view_idx=views[step],
+                            denom=base_denom,
+                            w_box=w_box,
+                            w_id_sem=w_id_sem,
                         )
-                        w_box = float(getattr(args, 'w_box_cons', 0.5))
-                        cons = w_box * l_box
+                        active_any = diag['active_box'] | diag['active_sem']
                         stat_dict['cons_loss_box'] = stat_dict.get(
-                            'cons_loss_box', 0) + l_box.detach() / n_views_f
+                            'cons_loss_box', 0) + diag['l_box'] / n_views_f
+                        stat_dict['cons_loss_id_sem'] = stat_dict.get(
+                            'cons_loss_id_sem', 0) + diag['l_id_sem'] / n_views_f
+                        stat_dict['cons_stu_iou'] = stat_dict.get(
+                            'cons_stu_iou', 0) + (
+                                (diag['stu_iou'] * base_mask).sum() / base_denom
+                            ) / n_views_f
+                        stat_dict['cons_sem_cons'] = stat_dict.get(
+                            'cons_sem_cons', 0) + (
+                                (diag['c_cons'] * base_mask).sum() / base_denom
+                            ) / n_views_f
+                        stat_dict['cons_sem_stu'] = stat_dict.get(
+                            'cons_sem_stu', 0) + (
+                                (diag['c_stu'] * base_mask).sum() / base_denom
+                            ) / n_views_f
+                        stat_dict['cons_cos_sim'] = stat_dict.get(
+                            'cons_cos_sim', 0) + (
+                                (diag['cos_sim'] * base_mask).sum() / base_denom
+                            ) / n_views_f
+                        stat_dict['cons_better_box'] = stat_dict.get(
+                            'cons_better_box', 0) + (
+                                (diag['active_box'] & ema_ref['usable_base']).float().sum()
+                                / base_denom
+                            ) / n_views_f
+                        stat_dict['cons_better_id_sem'] = stat_dict.get(
+                            'cons_better_id_sem', 0) + (
+                                (diag['active_sem'] & ema_ref['usable_base']).float().sum()
+                                / base_denom
+                            ) / n_views_f
+                        stat_dict['cons_valid'] = stat_dict.get(
+                            'cons_valid', 0) + active_any.float().mean() / n_views_f
+                        stat_dict['cons_valid_n_mean'] = stat_dict.get(
+                            'cons_valid_n_mean', 0) + active_any.float().sum() / n_views_f
                         if step == 1:
-                            base_mask = ema_ref['usable_base'].float()
-                            base_denom = base_mask.sum().clamp(min=1.0)
-                            stat_dict['cons_valid'] = stat_dict.get(
-                                'cons_valid', 0) + v_box.float().mean()
-                            stat_dict['cons_valid_n_mean'] = stat_dict.get(
-                                'cons_valid_n_mean', 0) + v_box.float().sum()
                             stat_dict['cons_hit_box'] = stat_dict.get(
                                 'cons_hit_box', 0) + (
                                     (ema_ref['hit_box'] & ema_ref['usable_base']).float().sum()
+                                    / base_denom)
+                            stat_dict['cons_hit_sem'] = stat_dict.get(
+                                'cons_hit_sem', 0) + (
+                                    (ema_ref['hit_sem'] & ema_ref['usable_base']).float().sum()
                                     / base_denom)
                             stat_dict['cons_box_iou'] = stat_dict.get(
                                 'cons_box_iou', 0) + (
@@ -984,20 +1207,17 @@ class BaseTrainTester:
 
                         stat_dict['loss_consistency'] = stat_dict.get(
                             'loss_consistency', 0) + cons.detach() / n_views_f
-                        stat_dict[f'loss_view{views[step]}'] = stat_dict.get(
-                            f'loss_view{views[step]}', 0) + loss.detach()
 
                     scaled_loss = loss / (accum_steps * len(micro_batches))
-                    if cons is not None:
-                        global_it = (epoch - 1) * iters_per_epoch + batch_idx + 1
-                        lam = consistency_weight * min(1.0, global_it / cons_warm)
+                    if cons is not None and cur_lam > 0.0:
                         world_size = (dist.get_world_size()
                                       if dist.is_initialized() else 1)
                         n_views_f = float(len(micro_batches))
-                        scaled_loss = scaled_loss + lam * cons / (
+                        scaled_loss = scaled_loss + cur_lam * cons / (
                             accum_steps * n_views_f * world_size)
+                    if dual:
                         stat_dict['cons_lambda'] = stat_dict.get(
-                            'cons_lambda', 0) + lam / n_views_f
+                            'cons_lambda', 0) + cur_lam / float(len(micro_batches))
                     if use_amp:
                         scaler.scale(scaled_loss).backward()
                     else:
@@ -1022,11 +1242,10 @@ class BaseTrainTester:
                 scheduler.step()
                 if ema_model is not None:
                     ema_d = float(getattr(args, 'ema_decay', 0.996))
-                    src_model = model.module if hasattr(model, 'module') else model
                     with torch.no_grad():
-                        for p_ema, p_stu in zip(ema_model.parameters(), src_model.parameters()):
-                            p_ema.mul_(ema_d).add_(p_stu, alpha=1.0 - ema_d)
-                        for b_ema, b_stu in zip(ema_model.buffers(), src_model.buffers()):
+                        torch._foreach_mul_(ema_params, ema_d)
+                        torch._foreach_add_(ema_params, stu_params, alpha=1.0 - ema_d)
+                        for b_ema, b_stu in zip(ema_bufs, stu_bufs):
                             b_ema.copy_(b_stu)
 
             # Accumulate statistics and print out

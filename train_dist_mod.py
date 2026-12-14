@@ -30,7 +30,7 @@ import random
 from torch.utils.data import default_collate
 
 from main_utils import parse_option, BaseTrainTester
-from models import PVGround
+from models import MCLN, PVGround
 from datasets.joint_det_dataset import Joint3DDataset
 from evaluation.grounding_evaluator import GroundingEvaluator
 
@@ -58,6 +58,7 @@ def voxel_collate(batch):
         for key, val in voxel_batch.items():
             if isinstance(val, np.ndarray) or key == 'batch_size':
                 out[key] = val
+    out.setdefault('batch_size', len(batch))
     return out
 
 
@@ -69,6 +70,7 @@ class TrainTester(BaseTrainTester):
         """Initialize."""
         super().__init__(args)
         self.model_cfg = model_cfg
+        self.model_name = args.model
         pc_range = np.asarray(model_cfg.DATA_CONFIG.POINT_CLOUD_RANGE) 
         num_point_features=len(model_cfg.DATA_CONFIG.POINT_FEATURE_ENCODING.src_feature_list)
         self.data_processor = DataProcessor(model_cfg.DATA_PROCESSOR, pc_range, training, num_point_features)
@@ -88,7 +90,7 @@ class TrainTester(BaseTrainTester):
         # to run serially in the training loop); the settings are the very same
         # ones this class keeps for the fallback path.
         voxelizer_kwargs = dict(
-            voxelize=True,
+            voxelize=args.model != 'MCLN',
             voxelizer_cfg=self.model_cfg.DATA_PROCESSOR,
             pc_range=np.asarray(self.model_cfg.DATA_CONFIG.POINT_CLOUD_RANGE),
             num_point_features=len(
@@ -114,6 +116,7 @@ class TrainTester(BaseTrainTester):
                 scale_jitter=getattr(args, 'scale_jitter', 0.02),
                 color_aug_v2=getattr(args, 'color_aug_v2', False),
                 bbox_jitter=not getattr(args, 'dual_view', False),
+                standard_aug=getattr(args, 'standard_aug', False),
                 **voxelizer_kwargs
             )
 
@@ -138,24 +141,47 @@ class TrainTester(BaseTrainTester):
         num_input_channel = int(args.use_color) * 3
         num_class = 256 if args.use_soft_token_loss else 19
 
-        ModelClass = eval(args.model)
-        model = ModelClass(
-            self.model_cfg,
-            num_class=num_class,
-            input_feature_dim=num_input_channel,
-            num_queries=args.num_target,
-            num_decoder_layers=args.num_decoder_layers,
-            self_position_embedding=args.self_position_embedding,
-            contrastive_align_loss=args.use_contrastive_align,
-            pointnet_ckpt=args.pp_checkpoint,
-            data_path=args.data_root,
-            self_attend=args.self_attend,
-        )
+        if args.model == 'MCLN':
+            model = MCLN(
+                num_class=num_class,
+                num_obj_class=485,
+                input_feature_dim=num_input_channel,
+                num_queries=args.num_target,
+                num_decoder_layers=args.num_decoder_layers,
+                self_position_embedding=args.self_position_embedding,
+                contrastive_align_loss=args.use_contrastive_align,
+                butd=False,
+                pointnet_ckpt=args.pp_checkpoint,
+                data_path=args.data_root,
+                self_attend=args.self_attend,
+            )
+        elif args.model == 'PVGround':
+            model = PVGround(
+                self.model_cfg,
+                num_class=num_class,
+                input_feature_dim=num_input_channel,
+                num_queries=args.num_target,
+                num_decoder_layers=args.num_decoder_layers,
+                self_position_embedding=args.self_position_embedding,
+                contrastive_align_loss=args.use_contrastive_align,
+                pointnet_ckpt=args.pp_checkpoint,
+                data_path=args.data_root,
+                self_attend=args.self_attend,
+            )
+        else:
+            raise ValueError(f'Unsupported model: {args.model}')
         params = sum(p.numel() for p in model.parameters()) / 1e6
         print(f'Total parameters: {params:.2f}M')
         return model
 
     def _get_inputs(self, batch_data):
+        if self.model_name == 'MCLN':
+            return {
+                'point_clouds': batch_data['point_clouds'].float(),
+                'text': batch_data['utterances'],
+                'superpoint': batch_data['superpoint'],
+            }
+
         if 'voxel_data' in batch_data:
             voxel_batch = DataProcessor.collate_batch(batch_data.pop('voxel_data'))
         elif 'voxels' in batch_data:
@@ -175,7 +201,9 @@ class TrainTester(BaseTrainTester):
                 val = torch.from_numpy(val)
             if not isinstance(val, torch.Tensor):
                 continue
-            voxel_batch[key] = val.float().to(batch_data['point_clouds'].device)
+            voxel_batch[key] = val.float().to(
+                batch_data['point_clouds'].device, non_blocking=True
+            )
 
         return {
             'voxels': voxel_batch['voxels'],

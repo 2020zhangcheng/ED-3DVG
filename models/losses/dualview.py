@@ -1,8 +1,13 @@
-"""Symmetry-equivariant multi-view 3D box consensus distillation.
+"""Symmetry-equivariant minimal dual consensus distillation (Route A).
 
-Builds an EMA-teacher equivariant 3D box target across symmetry-paired views
-using outside-target Pos score margin for view weighting and an OR + 0.50 IoU
-quality gate, with zero reliance on masks, scene-graph slots, or distractor IDs.
+Distills two architecture-agnostic invariants from an EMA teacher across
+symmetry-paired views:
+1. Where (g-equivariant): target 3D box consensus with detached one-sided
+   ReLU IoU gain gate ``ReLU(cons_box_iou - stu_iou)``.
+2. Which (g-invariant): target-only unit-sphere Cosine consensus on
+   ``proj_queries[q0]`` with detached one-sided ReLU positive-token score gain
+   ``ReLU(c_cons - c_stu)``, leaving ``sem_cls_scores``, ``proj_tokens``,
+   and all non-target queries untouched.
 """
 
 import torch
@@ -49,10 +54,9 @@ def _extract_target_match_idx(end_points, gt_target, boxes, fallback_scores,
     return torch.where(has_m, q_m, q_fb)
 
 
-def _evaluator_pos_scores(end_points, prefix='last_'):
-    """Detached Pos query scores matching GroundingEvaluator."""
-    pmap = (end_points['positive_map'][:, 0] > 0).float()
-    signed_w = pmap.clone()
+def _signed_token_weights(end_points):
+    """Return detached token alignment weights matching GroundingEvaluator."""
+    signed_w = (end_points['positive_map'][:, 0] > 0).float()
     for key in ('modify_positive_map', 'pron_positive_map', 'rel_positive_map'):
         val = end_points.get(key)
         if val is not None:
@@ -60,25 +64,73 @@ def _evaluator_pos_scores(end_points, prefix='last_'):
     other = end_points.get('other_entity_map')
     if other is not None:
         signed_w = signed_w - other[:, 0].float()
+    return signed_w.detach()
 
-    logits = end_points[f'{prefix}sem_cls_scores'].detach().float()
-    pos_probs = F.softmax(logits, dim=-1)
-    if pos_probs.shape[-1] != signed_w.shape[-1]:
-        pad = pos_probs.new_zeros(
-            pos_probs.shape[0], pos_probs.shape[1], signed_w.shape[-1]
-        )
-        pad[..., :pos_probs.shape[-1]] = pos_probs
-        pos_probs = pad
-    s_pos = torch.einsum('bqt,bt->bq', pos_probs, signed_w)
-    return s_pos.detach()
+
+def _aggregate_signed_probs(probs, signed_w):
+    """Align trailing token dimension and project token probs onto signed_w."""
+    t_probs, t_w = probs.shape[-1], signed_w.shape[-1]
+    if t_probs < t_w:
+        probs = F.pad(probs, (0, t_w - t_probs))
+    elif t_probs > t_w:
+        probs = probs[..., :t_w]
+    return torch.einsum('bqt,bt->bq', probs, signed_w)
+
+
+def _evaluator_pos_scores(end_points, prefix='last_', detach=True):
+    """Pos query scores matching GroundingEvaluator."""
+    signed_w = _signed_token_weights(end_points)
+    logits = end_points[f'{prefix}sem_cls_scores']
+    if detach:
+        logits = logits.detach()
+    pos_probs = F.softmax(logits.float(), dim=-1)
+    scores = _aggregate_signed_probs(pos_probs, signed_w)
+    return scores.detach() if detach else scores
+
+
+def _evaluator_sem_scores(end_points, prefix='last_', detach=True):
+    """Contrastive Sem query scores matching GroundingEvaluator (tokens always detached)."""
+    q_key = f'{prefix}proj_queries'
+    if q_key not in end_points or 'proj_tokens' not in end_points:
+        return None
+    signed_w = _signed_token_weights(end_points)
+    pq = end_points[q_key]
+    if detach:
+        pq = pq.detach()
+    pt = end_points['proj_tokens'].detach().float()
+    sem_logits = torch.matmul(pq.float(), pt.transpose(-1, -2)) / 0.07
+    sem_probs = F.softmax(sem_logits, dim=-1)
+    scores = _aggregate_signed_probs(sem_probs, signed_w)
+    return scores.detach() if detach else scores
+
+
+def _outside_margin(scores, q0, out_mask):
+    """Margin between matched target ``q0`` and hardest external query (IoU < neg_thr)."""
+    b_arange = torch.arange(scores.shape[0], device=scores.device)
+    has_out = out_mask.any(dim=-1)
+    s_out = scores.masked_fill(~out_mask, float('-inf'))
+    s_out_max = torch.where(
+        has_out, s_out.max(dim=-1).values, scores.new_zeros(scores.shape[0])
+    )
+    return scores[b_arange, q0] - s_out_max
+
+
+def _target_pos_token_score(unit_q, proj_tokens, pos_mask, temp=0.07):
+    """Positive-token softmax probability mass in [0, 1] for a target vector."""
+    logits = torch.einsum(
+        'bd,bld->bl', unit_q.float(), proj_tokens.detach().float()
+    ) / temp
+    probs = F.softmax(logits, dim=-1)
+    t_probs, t_mask = probs.shape[-1], pos_mask.shape[-1]
+    if t_probs < t_mask:
+        probs = F.pad(probs, (0, t_mask - t_probs))
+    elif t_probs > t_mask:
+        probs = probs[..., :t_mask]
+    return (probs * pos_mask).sum(dim=-1)
 
 
 def apply_sym_to_boxes(boxes, sym_op):
-    """Apply discrete D4 transform ``sym_op = (flip_x, flip_y, rot_k)`` to boxes.
-
-    Matches ``_augment_dual`` order: optional axis flips first, then
-    counter-clockwise rotation around +z by ``rot_k * 90`` degrees.
-    """
+    """Apply discrete D4 transform ``sym_op = (flip_x, flip_y, rot_k)`` to boxes."""
     if sym_op is None:
         return boxes
     flip_x = sym_op[:, 0].bool()
@@ -134,15 +186,9 @@ def invert_sym_on_boxes(boxes, sym_op):
     return torch.stack([ocx, ocy, cz, rdx, rdy, dz], dim=-1)
 
 
-def extract_box_only_view(end_points, neg_iou_thresh=0.25, pos_thr=0.5,
-                          prefix='last_', is_teacher=True):
-    """Extract target 3D box and (for teacher) outside-distractor score margin.
-
-    Student mode (``is_teacher=False``) never reads ``sem_cls_scores``,
-    ``proj_queries``, ``proj_tokens``, ``sp_last_pred_masks``,
-    ``distractor_ids``, or ``all_bboxes``, keeping classification calibration
-    and text representations 100% isolated from consensus gradients.
-    """
+def extract_dual_cons_view(end_points, neg_iou_thresh=0.25, pos_thr=0.5,
+                           prefix='last_', is_teacher=True):
+    """Extract target 3D box and target unit semantic vector for one view."""
     pred_boxes_live = torch.cat([
         end_points[f'{prefix}center'],
         end_points[f'{prefix}pred_size'].clamp(min=1e-6),
@@ -158,25 +204,26 @@ def extract_box_only_view(end_points, neg_iou_thresh=0.25, pos_thr=0.5,
     batch_size = boxes.shape[0]
     device = boxes.device
     b_arange = torch.arange(batch_size, device=device)
+    q_key = f'{prefix}proj_queries'
 
     if is_teacher:
-        s_pos = _evaluator_pos_scores(end_points, prefix=prefix)
+        out_mask = (aabb_iou(boxes, gt_target) < float(neg_iou_thresh)).detach()
+        s_pos = _evaluator_pos_scores(end_points, prefix=prefix, detach=True)
         q0 = _extract_target_match_idx(
             end_points, gt_target, boxes, s_pos, pos_thr=pos_thr
         )
-        ious = aabb_iou(boxes, gt_target)
-        out_mask = ious < float(neg_iou_thresh)
-        has_out = out_mask.any(dim=-1)
-        s_out = s_pos.masked_fill(~out_mask, float('-inf'))
-        s_out_max = torch.where(
-            has_out, s_out.max(dim=-1).values, torch.zeros_like(s_pos[:, 0])
-        )
-        margin = s_pos[b_arange, q0] - s_out_max
+        margin_pos = _outside_margin(s_pos, q0, out_mask).detach()
         top1_q = s_pos.argmax(dim=-1)
         top1_iou = aabb_iou(
             boxes[b_arange, top1_q].unsqueeze(1), gt_target
-        ).squeeze(1)
+        ).squeeze(1).detach()
         tgt_box = boxes[b_arange, q0].float()
+        u_tgt = (
+            F.normalize(
+                end_points[q_key][b_arange, q0].detach().float(), p=2, dim=-1
+            )
+            if q_key in end_points else None
+        )
         sym_op = end_points.get('dual_sym_op')
         if sym_op is None:
             sym_op = torch.zeros((batch_size, 3), dtype=torch.long, device=device)
@@ -186,8 +233,9 @@ def extract_box_only_view(end_points, neg_iou_thresh=0.25, pos_thr=0.5,
             tgt_box=tgt_box,
             gt_target=gt_target,
             sym_op=sym_op,
-            margin=margin.detach(),
-            top1_iou=top1_iou.detach(),
+            u_tgt=u_tgt,
+            margin_pos=margin_pos,
+            top1_iou=top1_iou,
             usable=valid_tgt,
         )
 
@@ -196,22 +244,46 @@ def extract_box_only_view(end_points, neg_iou_thresh=0.25, pos_thr=0.5,
         end_points, gt_target, boxes, zero_scores, pos_thr=pos_thr
     )
     tgt_box = pred_boxes_live[b_arange, q0].float()
+    has_sem = (q_key in end_points) and ('proj_tokens' in end_points)
+    u_tgt = (
+        end_points[q_key][b_arange, q0].float()
+        if has_sem else None
+    )
+    proj_tokens = (
+        end_points['proj_tokens'].detach().float()
+        if has_sem else None
+    )
+    pos_mask = (pmap > 0).float().detach() if has_sem else None
     return dict(
         tgt_box=tgt_box,
+        u_tgt=u_tgt,
+        proj_tokens=proj_tokens,
+        pos_mask=pos_mask,
         usable=valid_tgt,
     )
 
 
-def build_box_only_consensus(v0, v1, usable_both, margin_temp=0.2, gate_iou=0.5):
-    """Build symmetry-equivariant 3D box consensus with margin-based alpha."""
+def build_dual_cons(v0, v1, usable_both, margin_temp=0.2, gate_iou=0.5):
+    """Build equivariant box consensus (Where) and target prototype (Which)."""
     temp = max(float(margin_temp), 1e-6)
-    alpha = torch.sigmoid((v0['margin'] - v1['margin']) / temp)
+    alpha = torch.sigmoid((v0['margin_pos'] - v1['margin_pos']) / temp)
 
     b0 = v0['tgt_box'].detach()
     b1_in_v0 = invert_sym_on_boxes(v1['tgt_box'].detach(), v1['sym_op'])
     b_bar_v0 = (alpha[:, None] * b0 + (1.0 - alpha[:, None]) * b1_in_v0).detach()
     b_bar_v1 = apply_sym_to_boxes(b_bar_v0, v1['sym_op']).detach()
-    cons_box_iou = aabb_iou(b_bar_v0.unsqueeze(1), v0['gt_target']).squeeze(1)
+    gt_v0 = v0['gt_target'].detach()
+    gt_v1 = apply_sym_to_boxes(gt_v0, v1['sym_op']).detach()
+    cons_box_iou = aabb_iou(b_bar_v0.unsqueeze(1), gt_v0).squeeze(1).detach()
+
+    u_bar = (
+        F.normalize(
+            alpha[:, None] * v0['u_tgt'] + (1.0 - alpha[:, None]) * v1['u_tgt'],
+            p=2, dim=-1,
+        ).detach()
+        if (v0['u_tgt'] is not None and v1['u_tgt'] is not None)
+        else None
+    )
 
     if gate_iou > 0:
         hit0 = v0['top1_iou'] > gate_iou
@@ -225,37 +297,98 @@ def build_box_only_consensus(v0, v1, usable_both, margin_temp=0.2, gate_iou=0.5)
         rescued_raw = torch.zeros_like(usable_both)
 
     hit_box = usable_both & geo_ok & box_iou_ok
+    hit_sem = (
+        usable_both & geo_ok
+        if u_bar is not None else torch.zeros_like(usable_both)
+    )
     rescued = hit_box & rescued_raw
     return dict(
         b_bar_v0=b_bar_v0,
         b_bar_v1=b_bar_v1,
-        cons_box_iou=cons_box_iou.detach(),
+        gt_v0=gt_v0,
+        gt_v1=gt_v1,
+        cons_box_iou=cons_box_iou,
+        u_bar=u_bar,
         usable_base=usable_both,
         hit_box=hit_box,
+        hit_sem=hit_sem,
         rescued=rescued,
         alpha=alpha.detach(),
-        margin0=v0['margin'].detach(),
-        margin1=v1['margin'].detach(),
+        margin0=v0['margin_pos'].detach(),
+        margin1=v1['margin_pos'].detach(),
     )
 
 
-def box_only_consensus_loss(stu_view, cons_ref, valid_box, view_idx=0):
-    """Compute equivariant 3D box consensus loss on matched target query q0."""
-    zero_box = stu_view['tgt_box'].sum() * 0.0
-    if valid_box is None or not bool(valid_box.any()):
-        return zero_box
+def dual_cons_loss(stu_view, cons_ref, usable_stu, view_idx=0, denom=None,
+                   w_box=1.0, w_id_sem=1.0):
+    """Compute Where (3D box ReLU) + Which (target-only Cosine ReLU) losses."""
+    zero = stu_view['tgt_box'].sum() * 0.0
 
-    b_tgt_all = (
-        cons_ref['b_bar_v0'] if int(view_idx) == 0 else cons_ref['b_bar_v1']
+    def _scale(vals):
+        if denom is not None:
+            s = torch.as_tensor(
+                denom, device=vals.device, dtype=vals.dtype
+            ).clamp(min=1.0)
+            return vals.sum() / s
+        return vals.mean()
+
+    gt_exact = cons_ref['gt_v0'] if int(view_idx) == 0 else cons_ref['gt_v1']
+    stu_iou = aabb_iou(
+        stu_view['tgt_box'].detach().unsqueeze(1), gt_exact
+    ).squeeze(1)
+    gap_iou = F.relu(cons_ref['cons_box_iou'] - stu_iou).detach()
+    active_box = usable_stu & cons_ref['hit_box'] & (gap_iou > 0.0)
+    if float(w_box) > 0 and bool(active_box.any()):
+        b_tgt_all = cons_ref['b_bar_v0'] if int(view_idx) == 0 else cons_ref['b_bar_v1']
+        sb = stu_view['tgt_box'][active_box]
+        tb = b_tgt_all[active_box].detach()
+        l1 = (
+            F.l1_loss(sb[:, :3], tb[:, :3], reduction='none').sum(-1)
+            + 0.5 * F.l1_loss(sb[:, 3:], tb[:, 3:], reduction='none').sum(-1)
+        )
+        giou = generalized_box_iou3d(
+            box_cxcyczwhd_to_xyzxyz(sb),
+            box_cxcyczwhd_to_xyzxyz(tb),
+        ).diagonal()
+        per_box = gap_iou[active_box] * (l1 + 0.2 * (1.0 - giou))
+        l_box = _scale(per_box)
+    else:
+        l_box = zero
+
+    if (float(w_id_sem) > 0 and stu_view['u_tgt'] is not None
+            and cons_ref['u_bar'] is not None):
+        u_bar = cons_ref['u_bar'].detach()
+        u_stu_live = F.normalize(stu_view['u_tgt'], p=2, dim=-1)
+        c_cons = _target_pos_token_score(
+            u_bar, stu_view['proj_tokens'], stu_view['pos_mask']
+        ).detach()
+        c_stu = _target_pos_token_score(
+            u_stu_live.detach(), stu_view['proj_tokens'], stu_view['pos_mask']
+        ).detach()
+        gap_sem = F.relu(c_cons - c_stu).detach()
+        cos_sim_live = (u_stu_live * u_bar).sum(dim=-1)
+        active_sem = usable_stu & cons_ref['hit_sem'] & (gap_sem > 0.0)
+        l_id_sem = (
+            _scale(gap_sem[active_sem] * (1.0 - cos_sim_live[active_sem]))
+            if bool(active_sem.any()) else zero
+        )
+        cos_sim = cos_sim_live.detach()
+    else:
+        active_sem = torch.zeros_like(usable_stu)
+        l_id_sem = zero
+        c_cons = torch.zeros_like(stu_iou)
+        c_stu = torch.zeros_like(stu_iou)
+        cos_sim = torch.zeros_like(stu_iou)
+
+    total = float(w_box) * l_box + float(w_id_sem) * l_id_sem
+    diag = dict(
+        l_box=l_box.detach(),
+        l_id_sem=l_id_sem.detach(),
+        active_box=active_box.detach(),
+        active_sem=active_sem.detach(),
+        stu_iou=stu_iou.detach(),
+        c_cons=c_cons,
+        c_stu=c_stu,
+        cos_sim=cos_sim,
     )
-    sb = stu_view['tgt_box'][valid_box]
-    tb = b_tgt_all[valid_box].detach()
-    l1 = (
-        F.l1_loss(sb[:, :3], tb[:, :3], reduction='none').sum(-1)
-        + 0.5 * F.l1_loss(sb[:, 3:], tb[:, 3:], reduction='none').sum(-1)
-    )
-    giou = generalized_box_iou3d(
-        box_cxcyczwhd_to_xyzxyz(sb),
-        box_cxcyczwhd_to_xyzxyz(tb),
-    ).diagonal()
-    return (l1 + 0.2 * (1.0 - giou)).mean()
+    return total, diag

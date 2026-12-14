@@ -16,6 +16,7 @@ import csv
 from collections import defaultdict
 import json
 import os
+import pickle
 import random
 import re
 from six.moves import cPickle
@@ -36,6 +37,31 @@ NUM_CLASSES = 485
 DC = ScannetDatasetConfig(NUM_CLASSES)
 DC18 = ScannetDatasetConfig(18)
 MAX_NUM_OBJ = 132
+
+
+def _load_or_build_cached_annos(cache_path, signature, builder_fn):
+    """Load parsed annotations from atomic pickle cache, or build & cache them."""
+    if os.path.exists(cache_path):
+        try:
+            with open(cache_path, 'rb') as f:
+                payload = pickle.load(f)
+            if isinstance(payload, dict) and payload.get('sig') == signature:
+                return payload['annos']
+        except Exception:
+            pass
+
+    annos = builder_fn()
+    try:
+        cache_dir = os.path.dirname(cache_path)
+        if cache_dir:
+            os.makedirs(cache_dir, exist_ok=True)
+        tmp_path = f'{cache_path}.tmp.{os.getpid()}'
+        with open(tmp_path, 'wb') as f:
+            pickle.dump({'sig': signature, 'annos': annos}, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_path, cache_path)
+    except Exception:
+        pass
+    return annos
 
 # Words that encode handedness from the viewer's point of view. A reflection
 # across the YZ plane (x -> -x) turns "left" into "right", so a mirrored scene
@@ -191,6 +217,17 @@ _VIEW_SYN_RE = re.compile(
         re.escape(k) for k in sorted(_VIEW_SYNONYMS, key=len, reverse=True)
     ) + r')(?![a-z\-])', re.I)
 
+# NR3D Bucket B only keeps "across from" <-> "opposite" to avoid OOD
+# ("ahead of", "in back of") and inanimate ("looking at") rewrites.
+_NR3D_VIEW_SYNONYMS = {
+    'across from': ['opposite'],
+    'opposite': ['across from'],
+}
+_NR3D_VIEW_SYN_RE = re.compile(
+    r'(?<![a-z\-])(?:' + '|'.join(
+        re.escape(k) for k in sorted(_NR3D_VIEW_SYNONYMS, key=len, reverse=True)
+    ) + r')(?![a-z\-])', re.I)
+
 # "facing away from" is the opposite relation and "facing left/right" carries
 # handedness, so neither may be rewritten here.
 _VIEW_SYN_BLOCK_NEXT = {'facing': {'away', 'left', 'right'}}
@@ -271,7 +308,7 @@ def _swap_table_synonyms(caption, prob, table, pattern):
 
 
 
-def _swap_view_synonyms(caption, prob):
+def _swap_view_synonyms(caption, prob, table=_VIEW_SYNONYMS, pattern=_VIEW_SYN_RE):
     """Rewrite view-dependent phrases into corpus-attested synonyms.
 
     ``prob`` is drawn **once per caption**: either every eligible phrase of the
@@ -287,10 +324,10 @@ def _swap_view_synonyms(caption, prob):
     pieces = []
     shifts = []
     last = 0
-    for match in _VIEW_SYN_RE.finditer(caption):
+    for match in pattern.finditer(caption):
         word = match.group(0)
         key = word.lower()
-        replacements = _VIEW_SYNONYMS.get(key)
+        replacements = table.get(key)
         if not replacements:
             continue
         tail = caption[match.end():].lstrip(' ')
@@ -328,6 +365,7 @@ class Joint3DDataset(Dataset):
                  scale_jitter=0.02,
                  color_aug_v2=False,
                  bbox_jitter=True,
+                 standard_aug=False,
                  voxelize=False, voxelizer_cfg=None, pc_range=None,
                  num_point_features=6):
         """Initialize dataset for ScanRefer, NR3D, and ScanNet detection prompts."""
@@ -353,6 +391,7 @@ class Joint3DDataset(Dataset):
         self.color_aug_v2 = bool(color_aug_v2)
         # Disable box jitter during dual-view runs so view alignment stays exact.
         self.bbox_jitter = bool(bbox_jitter)
+        self.standard_aug = bool(standard_aug)
         self._view_augment = True
         self._item_seed = None
 
@@ -422,37 +461,43 @@ class Joint3DDataset(Dataset):
             split = 'test'
         with open('data/meta_data/nr3d_%s_scans.txt' % split) as f:
             scan_ids = set(eval(f.read()))
-        with open(self.data_path + 'ReferIt3D/nr3d.csv') as f:
-            csv_reader = csv.reader(f)
-            headers = next(csv_reader)
-            headers = {header: h for h, header in enumerate(headers)}
-            annos = [
-                {
-                    'scan_id': line[headers['scan_id']],
-                    'target_id': int(line[headers['target_id']]),
-                    'target': line[headers['instance_type']],
-                    'utterance': line[headers['utterance']],
-                    'dataset': 'nr3d'
-                }
-                for line in csv_reader
-                if line[headers['scan_id']] in scan_ids
-                and (
-                    str(line[headers['correct_guess']]).lower() == 'true'
-                    or split != 'test'
-                )
-            ]
+        cache_path = os.path.join(self.data_path, 'ReferIt3D', f'cached_parsed_annos_{split}.pkl')
+        sig = (1, split, len(scan_ids))
 
-        Scene_graph_parse(annos)
+        def _build():
+            with open(self.data_path + 'ReferIt3D/nr3d.csv') as f:
+                csv_reader = csv.reader(f)
+                headers = next(csv_reader)
+                headers = {header: h for h, header in enumerate(headers)}
+                annos = [
+                    {
+                        'scan_id': line[headers['scan_id']],
+                        'target_id': int(line[headers['target_id']]),
+                        'target': line[headers['instance_type']],
+                        'utterance': line[headers['utterance']],
+                        'dataset': 'nr3d'
+                    }
+                    for line in csv_reader
+                    if line[headers['scan_id']] in scan_ids
+                    and (
+                        str(line[headers['correct_guess']]).lower() == 'true'
+                        or split != 'test'
+                    )
+                ]
 
-        for anno in annos:
-            anno['distractor_ids'] = [
-                ind
-                for ind in range(len(self.scans[anno['scan_id']].three_d_objects))
-                if self.scans[anno['scan_id']].get_object_instance_label(ind) == anno['target']
-                and ind != anno['target_id']
-            ][:32]
+            Scene_graph_parse(annos)
 
-        return annos
+            for anno in annos:
+                anno['distractor_ids'] = [
+                    ind
+                    for ind in range(len(self.scans[anno['scan_id']].three_d_objects))
+                    if self.scans[anno['scan_id']].get_object_instance_label(ind) == anno['target']
+                    and ind != anno['target_id']
+                ][:32]
+
+            return annos
+
+        return _load_or_build_cached_annos(cache_path, sig, _build)
 
     def load_scanrefer_annos(self):
         """Load annotations of ScanRefer."""
@@ -462,63 +507,72 @@ class Joint3DDataset(Dataset):
             split = 'val'
         with open(_path + '_%s.txt' % split) as f:
             scan_ids = [line.rstrip().strip('\n') for line in f.readlines()]
-        with open(_path + '_%s.json' % split) as f:
-            reader = json.load(f)
-        if self.wo_obj_name != "None":
-            with open(self.wo_obj_name) as f:
+
+        def _build():
+            with open(_path + '_%s.json' % split) as f:
                 reader = json.load(f)
+            if self.wo_obj_name != "None":
+                with open(self.wo_obj_name) as f:
+                    reader = json.load(f)
 
-        annos = [
-            {
-                'scan_id': anno['scene_id'],
-                'target_id': int(anno['object_id']),
-                'distractor_ids': [],
-                'utterance': ' '.join(anno['token']),
-                'target': ' '.join(str(anno['object_name']).split('_')),
-                'dataset': 'scanrefer'
-            }
-            for anno in reader
-            if anno['scene_id'] in scan_ids
-        ]
-
-        Scene_graph_parse(annos)
-
-        scene2obj = defaultdict(list)
-        sceneobj2used = defaultdict(list)
-        for anno in annos:
-            nyu_labels = [
-                self.label_mapclass[
-                    self.scans[anno['scan_id']].get_object_instance_label(ind)
-                ]
-                for ind in range(len(self.scans[anno['scan_id']].three_d_objects))
+            annos = [
+                {
+                    'scan_id': anno['scene_id'],
+                    'target_id': int(anno['object_id']),
+                    'distractor_ids': [],
+                    'utterance': ' '.join(anno['token']),
+                    'target': ' '.join(str(anno['object_name']).split('_')),
+                    'dataset': 'scanrefer'
+                }
+                for anno in reader
+                if anno['scene_id'] in scan_ids
             ]
-            labels = [DC18.type2class.get(lbl, 17) for lbl in nyu_labels]
-            anno['distractor_ids'] = [
-                ind
-                for ind in range(len(self.scans[anno['scan_id']].three_d_objects))
-                if labels[ind] == labels[anno['target_id']]
-                and ind != anno['target_id']
-            ][:32]
-            if anno['target_id'] not in sceneobj2used[anno['scan_id']]:
-                sceneobj2used[anno['scan_id']].append(anno['target_id'])
-                scene2obj[anno['scan_id']].append(labels[anno['target_id']])
 
-        for anno in annos:
-            if anno['scan_id'] not in list(self.scans.keys()):
-                continue
+            Scene_graph_parse(annos)
 
-            nyu_labels = [
-                self.label_mapclass[
-                    self.scans[anno['scan_id']].get_object_instance_label(ind)
+            scene2obj = defaultdict(list)
+            sceneobj2used = defaultdict(list)
+            for anno in annos:
+                nyu_labels = [
+                    self.label_mapclass[
+                        self.scans[anno['scan_id']].get_object_instance_label(ind)
+                    ]
+                    for ind in range(len(self.scans[anno['scan_id']].three_d_objects))
                 ]
-                for ind in range(len(self.scans[anno['scan_id']].three_d_objects))
-            ]
-            labels = [DC18.type2class.get(lbl, 17) for lbl in nyu_labels]
-            anno['unique'] = (
-                np.array(scene2obj[anno['scan_id']])
-                == labels[anno['target_id']]
-            ).sum() == 1
-        return annos
+                labels = [DC18.type2class.get(lbl, 17) for lbl in nyu_labels]
+                anno['distractor_ids'] = [
+                    ind
+                    for ind in range(len(self.scans[anno['scan_id']].three_d_objects))
+                    if labels[ind] == labels[anno['target_id']]
+                    and ind != anno['target_id']
+                ][:32]
+                if anno['target_id'] not in sceneobj2used[anno['scan_id']]:
+                    sceneobj2used[anno['scan_id']].append(anno['target_id'])
+                    scene2obj[anno['scan_id']].append(labels[anno['target_id']])
+
+            for anno in annos:
+                if anno['scan_id'] not in list(self.scans.keys()):
+                    continue
+
+                nyu_labels = [
+                    self.label_mapclass[
+                        self.scans[anno['scan_id']].get_object_instance_label(ind)
+                    ]
+                    for ind in range(len(self.scans[anno['scan_id']].three_d_objects))
+                ]
+                labels = [DC18.type2class.get(lbl, 17) for lbl in nyu_labels]
+                anno['unique'] = (
+                    np.array(scene2obj[anno['scan_id']])
+                    == labels[anno['target_id']]
+                ).sum() == 1
+            return annos
+
+        if self.wo_obj_name == "None":
+            cache_path = os.path.join(
+                self.data_path, 'ScanRefer', f'cached_parsed_annos_{split}.pkl'
+            )
+            return _load_or_build_cached_annos(cache_path, (1, split, len(scan_ids)), _build)
+        return _build()
 
     def load_scannet_annos(self):
         """Load annotations of scannet."""
@@ -752,7 +806,13 @@ class Joint3DDataset(Dataset):
         if _has_chirality_word(caption):
             return anno, False
 
-        new_caption, shifts = _swap_view_synonyms(caption, self.view_synonym_prob)
+        if anno.get('dataset') == 'nr3d':
+            new_caption, shifts = _swap_view_synonyms(
+                caption, self.view_synonym_prob,
+                table=_NR3D_VIEW_SYNONYMS, pattern=_NR3D_VIEW_SYN_RE,
+            )
+        else:
+            new_caption, shifts = _swap_view_synonyms(caption, self.view_synonym_prob)
         if not shifts:
             return anno, False
 
@@ -806,31 +866,84 @@ class Joint3DDataset(Dataset):
             'use_lead_xyz': True,
         })
 
+    def _augment_standard(self, pc, color, rotate):
+        """Official single-view MCLN / EDA point cloud augmentation."""
+        augmentations = {}
+        if rotate:
+            theta_z = 90 * np.random.randint(0, 4) + (2 * np.random.rand() - 1) * 5
+            augmentations['yz_flip'] = np.random.random() > 0.5
+            if augmentations['yz_flip']:
+                pc[:, 0] = -pc[:, 0]
+            augmentations['xz_flip'] = np.random.random() > 0.5
+            if augmentations['xz_flip']:
+                pc[:, 1] = -pc[:, 1]
+        else:
+            theta_z = (2 * np.random.rand() - 1) * 5
+        augmentations['theta_z'] = theta_z
+        pc[:, :3] = rot_z(pc[:, :3], theta_z)
+
+        theta_x = (2 * np.random.rand() - 1) * 2.5
+        augmentations['theta_x'] = theta_x
+        pc[:, :3] = rot_x(pc[:, :3], theta_x)
+
+        theta_y = (2 * np.random.rand() - 1) * 2.5
+        augmentations['theta_y'] = theta_y
+        pc[:, :3] = rot_y(pc[:, :3], theta_y)
+
+        noise = np.random.rand(len(pc), 3) * 5e-3
+        augmentations['noise'] = noise
+        pc[:, :3] = pc[:, :3] + noise
+
+        augmentations['shift'] = np.random.random((3,))[None, :] - 0.5
+        pc[:, :3] += augmentations['shift']
+
+        augmentations['scale'] = 0.98 + 0.04 * np.random.random()
+        pc[:, :3] *= augmentations['scale']
+
+        if color is not None:
+            color += self.mean_rgb
+            color *= 0.98 + 0.04 * np.random.random((len(color), 3))
+            color -= self.mean_rgb
+        return pc, color, augmentations
+
     def _get_pc(self, anno, scan, mirror=False):
         """Return a point cloud representation of the current scene."""
         color = scan.color - self.mean_rgb if self.use_color else None
 
         augmentations = {}
-        if self.augment and self.split == 'train':
-            rng = (np.random.RandomState(self._item_seed)
-                   if self._item_seed is not None else np.random)
-            pc, color, aug_small = self._augment_small(scan.pc, color, rng)
-            augmentations.update(aug_small)
-        if self._augment_active:
-            rotate = (
-                anno['dataset'] == 'scannet'
-                or (
-                    anno['dataset'] in ('nr3d', 'scanrefer')
-                    and self._augment_nr3d(anno['utterance'])
+        if self.standard_aug:
+            if self.augment and self.split == 'train':
+                rotate = (
+                    anno['dataset'] == 'scannet'
+                    or (
+                        anno['dataset'] in ('nr3d', 'scanrefer')
+                        and self._augment_nr3d(anno['utterance'])
+                    )
                 )
-            )
-            caption_norm = ' '.join(anno['utterance'].replace(',', ' ,').split())
-            is_bucket_b = (not rotate) and not _has_chirality_word(caption_norm)
-            pc, aug_dual = self._augment_dual(scan.pc, rotate, mirror,
-                                              mirror_x=is_bucket_b)
-            augmentations.update(aug_dual)
-        if self.augment and self.split == 'train':
-            scan.pc = pc
+                pc, color, aug_std = self._augment_standard(scan.pc, color, rotate)
+                augmentations.update(aug_std)
+                scan.pc = pc
+        else:
+            if self.augment and self.split == 'train':
+                rng = (np.random.RandomState(self._item_seed)
+                       if self._item_seed is not None else np.random)
+                pc, color, aug_small = self._augment_small(scan.pc, color, rng)
+                augmentations.update(aug_small)
+            if self._augment_active:
+                rotate = (
+                    anno['dataset'] == 'scannet'
+                    or (
+                        anno['dataset'] in ('nr3d', 'scanrefer')
+                        and self._augment_nr3d(anno['utterance'])
+                    )
+                )
+                caption_norm = ' '.join(anno['utterance'].replace(',', ' ,').split())
+                is_bucket_b = (not rotate) and not _has_chirality_word(caption_norm)
+                pc, aug_dual = self._augment_dual(scan.pc, rotate, mirror,
+                                                  mirror_x=is_bucket_b)
+                augmentations.update(aug_dual)
+            if self.augment and self.split == 'train':
+                scan.pc = pc
 
         point_cloud = scan.pc
         if color is not None:
@@ -1142,7 +1255,7 @@ class Joint3DDataset(Dataset):
                 ]
             anno['utterance'] = utterance
 
-        if self._augment_active:
+        if self._augment_active and not self.standard_aug:
             anno, mirror = self._chirality_mirror(anno)
             anno_paraphrased, _ = self._view_synonym_rewrite(anno)
             anno_paraphrased = self._rel_synonym_rewrite(anno_paraphrased)
@@ -1204,12 +1317,6 @@ class Joint3DDataset(Dataset):
                 else anno['target_id'][0]
             ),
             "point_instance_label": point_instance_label.astype(np.int64),
-            "all_bboxes": all_bboxes.astype(np.float32),
-            "all_bbox_label_mask": all_bbox_label_mask.astype(np.bool),
-            "distractor_ids": np.array(
-                anno['distractor_ids']
-                + [-1] * (32 - len(anno['distractor_ids']))
-            ).astype(int),
             "is_view_dep": self._is_view_dep(anno['utterance']),
             "is_hard": len(anno['distractor_ids']) > 1,
             "is_unique": len(anno['distractor_ids']) == 0,
