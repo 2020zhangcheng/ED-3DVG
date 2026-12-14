@@ -847,32 +847,32 @@ def _render_case_quad(case, align_mats, mesh_dir, width=1200, height=760):
     img_orig_pv = _render_scene_view(
         mesh_orig,
         [
-            (case['orig_gt_box'], RED, 0.017, 0.0),
-            (case['pv_clean_box'], GREEN, 0.017, 0.011),
+            (case['orig_gt_box'], GREEN, 0.017, 0.0),
+            (case['pv_clean_box'], RED, 0.017, 0.011),
         ],
         eye_orig, look_orig, width=width, height=height,
     )
     img_orig_ours = _render_scene_view(
         mesh_orig,
         [
-            (case['orig_gt_box'], RED, 0.017, 0.0),
-            (case['ours_clean_box'], GREEN, 0.017, 0.011),
+            (case['orig_gt_box'], GREEN, 0.017, 0.0),
+            (case['ours_clean_box'], RED, 0.017, 0.011),
         ],
         eye_orig, look_orig, width=width, height=height,
     )
     img_mirr_pv = _render_scene_view(
         mesh_mirr,
         [
-            (case['mirr_gt_box'], RED, 0.018, 0.0),
-            (case['pv_mirr_box'], GREEN, 0.018, 0.008),
+            (case['mirr_gt_box'], GREEN, 0.018, 0.0),
+            (case['pv_mirr_box'], RED, 0.018, 0.008),
         ],
         eye_mirr, look_mirr, width=width, height=height,
     )
     img_mirr_ours = _render_scene_view(
         mesh_mirr,
         [
-            (case['mirr_gt_box'], RED, 0.017, 0.0),
-            (case['ours_mirr_box'], GREEN, 0.017, 0.011),
+            (case['mirr_gt_box'], GREEN, 0.017, 0.0),
+            (case['ours_mirr_box'], RED, 0.017, 0.011),
         ],
         eye_mirr, look_mirr, width=width, height=height,
     )
@@ -883,18 +883,19 @@ def _render_case_quad(case, align_mats, mesh_dir, width=1200, height=760):
 # Rich Serif Typography & Wireframe Legend Helpers
 # ---------------------------------------------------------------------------
 
-def _draw_wireframe_cube_icon(ax, cx, cy, size, color):
-    """Draw a miniature 3D isometric wireframe cube in equal-aspect data coords."""
+def _draw_wireframe_cube_icon(ax, cx, cy, size, color, lw=2.4):
+    """Draw a clean 9-edge exterior 3D isometric cube icon in equal-aspect coords."""
     s = size
-    dx, dy = s * 0.36, s * 0.32
-    bx = [cx - s * 0.4 + dx, cx + s * 0.4 + dx, cx + s * 0.4 + dx, cx - s * 0.4 + dx, cx - s * 0.4 + dx]
-    by = [cy - s * 0.4 + dy, cy - s * 0.4 + dy, cy + s * 0.4 + dy, cy + s * 0.4 + dy, cy - s * 0.4 + dy]
-    fx = [cx - s * 0.4, cx + s * 0.4, cx + s * 0.4, cx - s * 0.4, cx - s * 0.4]
-    fy = [cy - s * 0.4, cy - s * 0.4, cy + s * 0.4, cy + s * 0.4, cy - s * 0.4]
-    ax.plot(bx, by, color=color, lw=1.7, clip_on=False)
-    ax.plot(fx, fy, color=color, lw=1.9, clip_on=False)
-    for k in range(4):
-        ax.plot([fx[k], bx[k]], [fy[k], by[k]], color=color, lw=1.7, clip_on=False)
+    dx, dy = s * 0.34, s * 0.28
+    x0, x1 = cx - s * 0.45, cx + s * 0.35
+    y0, y1 = cy - s * 0.44, cy + s * 0.36
+    kw = dict(color=color, lw=lw, solid_joinstyle='round', solid_capstyle='round', clip_on=False)
+    # Front square (4 edges)
+    ax.plot([x0, x1, x1, x0, x0], [y0, y0, y1, y1, y0], **kw)
+    # Top face exterior (3 edges)
+    ax.plot([x0, x0 + dx, x1 + dx, x1], [y1, y1 + dy, y1 + dy, y1], **kw)
+    # Right face exterior (2 edges)
+    ax.plot([x1, x1 + dx, x1 + dx], [y0, y0 + dy, y1 + dy], **kw)
 
 
 def _tokenize_with_roles(utterance, target_cat):
@@ -916,13 +917,13 @@ def _tokenize_with_roles(utterance, target_cat):
 
 def _draw_highlighted_sentence(
     ax, x0, y0, max_width_px, prefix, tagged_words,
-    fontsize=11.0, line_height=0.120, chirality_color='#155EEF',
+    fontsize=13.8, line_height=0.118, chirality_color='#155EEF',
     body_x=None, dry_run=False,
 ):
     """Render word-wrapped rich serif text with vertical alignment between rows."""
     fig = ax.figure
     renderer = fig.canvas.get_renderer()
-    space_w = 0.014 * (fontsize / 11.0)
+    space_w = 0.0115 * (fontsize / 13.5)
     bbox_ax = ax.get_window_extent(renderer=renderer)
     ax_w_px = bbox_ax.width
     wrap_x = body_x if body_x is not None else x0
@@ -931,7 +932,7 @@ def _draw_highlighted_sentence(
     if not dry_run and prefix:
         ax.text(
             x0, y0, prefix,
-            fontsize=fontsize, fontweight='bold', color='#222222',
+            fontsize=fontsize, fontweight='bold', color='#111111',
             fontfamily='serif', va='top', ha='left', transform=ax.transAxes,
         )
 
@@ -943,11 +944,9 @@ def _draw_highlighted_sentence(
         color = '#111111'
         weight = 'normal'
         if role == 'target':
-            color = '#D91E1E'
-            weight = 'bold'
+            color = '#E01B1B'
         elif role == 'chirality':
             color = chirality_color
-            weight = 'bold'
 
         t = ax.text(
             0, 0, tok,
@@ -977,16 +976,16 @@ def _draw_highlighted_sentence(
 def _compose_figure(rendered_rows, cases, out_png, out_pdf):
     """Compose crisp CVPR-style 2x4 (or Nx4) + aligned Original/Mirror prompt panel."""
     plt.rcParams['font.family'] = 'serif'
-    plt.rcParams['font.serif'] = ['DejaVu Serif', 'Times New Roman', 'Liberation Serif']
+    plt.rcParams['font.serif'] = ['Times New Roman', 'Liberation Serif', 'Nimbus Roman', 'STIXGeneral']
 
     n_rows = len(cases)
-    fig = plt.figure(figsize=(20.8, 3.25 * n_rows + 0.78), dpi=300, facecolor='white')
+    fig = plt.figure(figsize=(20.8, 3.25 * n_rows + 0.88), dpi=300, facecolor='white')
 
     # Grid: top header row + n_rows image/text rows
     gs = fig.add_gridspec(
         nrows=n_rows + 1,
         ncols=5,
-        height_ratios=[0.18] + [1.0] * n_rows,
+        height_ratios=[0.24] + [1.0] * n_rows,
         width_ratios=[1.0, 1.0, 1.0, 1.0, 1.48],
         hspace=0.075,
         wspace=0.032,
@@ -1003,21 +1002,21 @@ def _compose_figure(rendered_rows, cases, out_png, out_pdf):
         ax_h = fig.add_subplot(gs[0, ci])
         ax_h.axis('off')
         ax_h.text(
-            0.5, 0.28, title,
-            ha='center', va='bottom', fontsize=12.0, fontweight='bold',
+            0.5, 0.25, title,
+            ha='center', va='bottom', fontsize=13.5, fontweight='bold',
             fontfamily='serif', color='#111111', transform=ax_h.transAxes,
         )
 
-    # Top-right legend with true equal-aspect 3D wireframe cubes
+    # Top-right legend with large, crisp 9-edge 3D wireframe cubes
     ax_leg = fig.add_subplot(gs[0, 4])
     ax_leg.set_aspect('equal')
-    ax_leg.set_xlim(0.0, 6.5)
-    ax_leg.set_ylim(0.0, 1.0)
+    ax_leg.set_xlim(0.0, 6.2)
+    ax_leg.set_ylim(0.0, 1.15)
     ax_leg.axis('off')
-    _draw_wireframe_cube_icon(ax_leg, 0.35, 0.42, 0.42, '#E02020')
-    ax_leg.text(0.75, 0.45, ': GT Box', va='center', ha='left', fontsize=12.0, fontfamily='serif', color='#111111')
-    _draw_wireframe_cube_icon(ax_leg, 2.55, 0.42, 0.42, '#17A633')
-    ax_leg.text(2.95, 0.45, ': Pred Box', va='center', ha='left', fontsize=12.0, fontfamily='serif', color='#111111')
+    _draw_wireframe_cube_icon(ax_leg, 0.42, 0.46, 0.66, '#14A82E', lw=2.4)
+    ax_leg.text(1.02, 0.48, ': GT Box', va='center', ha='left', fontsize=14.8, fontfamily='serif', color='#111111')
+    _draw_wireframe_cube_icon(ax_leg, 2.75, 0.46, 0.66, '#E01B1B', lw=2.4)
+    ax_leg.text(3.35, 0.48, ': Pred Box', va='center', ha='left', fontsize=14.8, fontfamily='serif', color='#111111')
 
     text_axes = []
     for ri, (imgs, case) in enumerate(zip(rendered_rows, cases)):
@@ -1045,19 +1044,19 @@ def _compose_figure(rendered_rows, cases, out_png, out_pdf):
         orig_tags = _tokenize_with_roles(case['orig_utterance'], case['target_cat'])
         mirr_tags = _tokenize_with_roles(case['mirr_utterance'], case['target_cat'])
         n_words = len(orig_tags)
-        fsize = 11.2 if n_words > 20 else 12.2
-        lh = 0.114 if n_words > 20 else 0.128
-        para_gap = 0.065
+        fsize = 13.8 if n_words > 20 else 15.0
+        lh = 0.118 if n_words > 20 else 0.135
+        para_gap = 0.068
 
         # Measure width of "Original:" label so both Original and Mirror bodies share exact body_x
         t_lbl = ax_txt.text(
             0, 0, 'Original:', fontsize=fsize, fontweight='bold',
             fontfamily='serif', alpha=0.0, transform=ax_txt.transAxes,
         )
-        w_lbl = (t_lbl.get_window_extent(renderer=renderer).width / ax_w_px) if ax_w_px > 0 else 0.18
+        w_lbl = (t_lbl.get_window_extent(renderer=renderer).width / ax_w_px) if ax_w_px > 0 else 0.19
         t_lbl.remove()
         x_label = 0.01
-        body_x = x_label + w_lbl + 0.025
+        body_x = x_label + w_lbl + 0.024
 
         _, n_orig_lines = _draw_highlighted_sentence(
             ax_txt, x_label, 0.90, ax_w_px * 0.985,
@@ -1072,7 +1071,7 @@ def _compose_figure(rendered_rows, cases, out_png, out_pdf):
             body_x=body_x, dry_run=True,
         )
         total_h = (n_orig_lines + n_mirr_lines) * lh + para_gap
-        y_start = min(max(0.50 + 0.50 * total_h, 0.72), 0.94)
+        y_start = min(max(0.50 + 0.50 * total_h, 0.72), 0.95)
 
         y_next, _ = _draw_highlighted_sentence(
             ax_txt, x_label, y_start, ax_w_px * 0.985,
