@@ -74,7 +74,6 @@ def _iou3d_par(box_a, box_b):
     union = vol_a[:, None] + vol_b[None, :] - intersection
     return intersection / union, union
 
-# BRIEF 3DIoU loss
 def generalized_box_iou3d(boxes1, boxes2):
     """
     Generalized IoU from https://giou.stanford.edu/
@@ -402,7 +401,6 @@ def sigmoid_focal_loss(inputs, targets, num_boxes, weight=1, alpha: float = 0.25
 
     return loss.mean(1).sum() / num_boxes
 
-# BRIEF Compute loss
 class SetCriterion(nn.Module):
     def __init__(self, matcher, losses={}, eos_coef=0.1, temperature=0.07):
         """
@@ -414,24 +412,19 @@ class SetCriterion(nn.Module):
         """
         super().__init__()
         self.matcher = matcher
-        self.eos_coef = eos_coef    # 0.1
+        self.eos_coef = eos_coef
         self.losses = losses
         self.temperature = temperature
     
-    #####################################
-    # BRIEF dense position-aligned loss #
-    #####################################
     def loss_pos_align(self, outputs, targets, indices, num_boxes, auxi_indices):
         logits = outputs["pred_logits"].log_softmax(-1)
         
-        # text position label
-        positive_map = torch.cat([t["positive_map"] for t in targets])                  # main object
-        modify_positive_map = torch.cat([t["modify_positive_map"] for t in targets])    # attribute(modify)
-        pron_positive_map = torch.cat([t["pron_positive_map"] for t in targets])        # pron
-        other_entity_map = torch.cat([t["other_entity_map"] for t in targets])          # other(auxi)
-        rel_positive_map = torch.cat([t["rel_positive_map"] for t in targets])          # relation
+        positive_map = torch.cat([t["positive_map"] for t in targets])
+        modify_positive_map = torch.cat([t["modify_positive_map"] for t in targets])
+        pron_positive_map = torch.cat([t["pron_positive_map"] for t in targets])
+        other_entity_map = torch.cat([t["other_entity_map"] for t in targets])
+        rel_positive_map = torch.cat([t["rel_positive_map"] for t in targets])
 
-        # Trick to get target indices across batches
         src_idx = self._get_src_permutation_idx(indices)
         tgt_idx = []
         offset = 0
@@ -447,7 +440,6 @@ class SetCriterion(nn.Module):
         rel_pos = rel_positive_map[tgt_idx]
         tgt_weight_pos = tgt_pos * 0.6 + mod_pos * 0.2 + pron_pos * 0.2 + rel_pos * 0.1
 
-        # mask, keep the positive term
         pos_mask = tgt_pos + mod_pos + pron_pos + rel_pos + other_pos
         target_mask = torch.zeros_like(logits)
         target_mask[:, :, -1] = 1
@@ -457,11 +449,9 @@ class SetCriterion(nn.Module):
         target_sim[:, :, -1] = 1
         target_sim[src_idx] = tgt_weight_pos
 
-        # STEP Compute entropy
         entropy = torch.log(target_sim + 1e-6) * target_sim
         loss_ce = (entropy - logits * target_sim).sum(-1)
 
-        # Weight less 'no_object'
         eos_coef = torch.full(
             loss_ce.shape, self.eos_coef,
             device=target_sim.device
@@ -475,7 +465,6 @@ class SetCriterion(nn.Module):
 
         return losses
 
-    # BRIEF object detection loss.
     def loss_boxes(self, outputs, targets, indices, num_boxes, auxi_indices):
         """Compute bbox losses."""
         assert 'pred_boxes' in outputs
@@ -506,7 +495,6 @@ class SetCriterion(nn.Module):
 
         return losses
 
-    # BRIEF object detection loss.
     def loss_masks(self, outputs, targets, indices, num_boxes, auxi_indices):
         """Compute mask losses."""
         losses = {}
@@ -521,14 +509,14 @@ class SetCriterion(nn.Module):
 
         if 'pred_masks' in outputs:
             for bs in range(len(outputs['pred_masks'])):
-                idx0 = indices[bs][0]  #预测的mask的idx
+                idx0 = indices[bs][0]
                 superpoint = outputs['superpoints'][bs]
-                idx1 = indices[bs][1]  #gt mask的idx
-                target = targets[bs]['masks'][idx1].float()  # [len(indices), 50000] [bs,50000] 
-                target_masks = scatter_mean(target, superpoint, dim=-1)  # [len(indices), super_num] [bs,super_num]
+                idx1 = indices[bs][1]
+                target = targets[bs]['masks'][idx1].float()
+                target_masks = scatter_mean(target, superpoint, dim=-1)
                 target_masks = (target_masks > 0.5).float()
 
-                src_masks = outputs['pred_masks'][bs][0][:target.shape[0]] # [len(indices), super_num] 
+                src_masks = outputs['pred_masks'][bs][0][:target.shape[0]]
                 sp_src_masks=outputs['sp_pred_masks'][bs][idx0]
                 
                 focal += sigmoid_focal_loss(src_masks, target_masks, num_boxes)
@@ -588,41 +576,31 @@ class SetCriterion(nn.Module):
 
         return losses
 
-    ############################
-    # BRIEF semantic alignment #
-    ############################
     def loss_sem_align(self, outputs, targets, indices, num_boxes, auxi_indices):
         tokenized = outputs["tokenized"]
 
-        # step 1. Contrastive logits
-        norm_text_emb = outputs["proj_tokens"]  # B, num_tokens=L, dim=64
-        norm_img_emb = outputs["proj_queries"]  # B, num_queries=256, dim=64
+        norm_text_emb = outputs["proj_tokens"]
+        norm_img_emb = outputs["proj_queries"]
         logits = (
             torch.matmul(norm_img_emb, norm_text_emb.transpose(-1, -2))
             / self.temperature
-        )  # [[B, num_queries, num_tokens]
+        )
 
-        # step 2. positive map
-        # construct a map such that positive_map[k, i, j] = True
-        # iff query i is associated to token j in batch item k
-        positive_map = torch.zeros(logits.shape, device=logits.device)  # ([B, 256, L])
-        # handle 'not mentioned'
-        inds = tokenized['attention_mask'].sum(1) - 1  # attention_mask
+        positive_map = torch.zeros(logits.shape, device=logits.device)
+        inds = tokenized['attention_mask'].sum(1) - 1
         positive_map[torch.arange(len(inds)), :, inds] = 0.5  
-        positive_map[torch.arange(len(inds)), :, inds - 1] = 0.5  # 将token seq
-        # handle true mentions
+        positive_map[torch.arange(len(inds)), :, inds - 1] = 0.5
         pmap = torch.cat([
             t['positive_map'][i] for t, (_, i) in zip(targets, indices)
         ], dim=0)[..., :logits.shape[-1]]
         idx = self._get_src_permutation_idx(indices)
         positive_map[idx] = pmap
-        positive_map = positive_map > 0  # 从gt中得到真正的pmap
+        positive_map = positive_map > 0
 
         modi_positive_map = torch.zeros(logits.shape, device=logits.device)
         pron_positive_map = torch.zeros(logits.shape, device=logits.device)
         other_positive_map = torch.zeros(logits.shape, device=logits.device)
         rel_positive_map = torch.zeros(logits.shape, device=logits.device)
-        # [positive, 256] --> [positive, L]
         pmap_modi = torch.cat([
             t['modify_positive_map'][i] for t, (_, i) in zip(targets, indices)
         ], dim=0)[..., :logits.shape[-1]]   
@@ -640,8 +618,6 @@ class SetCriterion(nn.Module):
         other_positive_map[idx] = pmap_other
         rel_positive_map[idx] = pmap_rel
 
-        # step object mask
-        # Mask for matches <> 'not mentioned'
         mask = torch.full(
             logits.shape[:2],
             self.eos_coef,
@@ -649,16 +625,13 @@ class SetCriterion(nn.Module):
         )
         mask[idx] = 1.0
 
-        # step text mask
-        # Token mask for matches <> 'not mentioned'
         tmask = torch.full(
             (len(logits), logits.shape[-1]),
             self.eos_coef,
             dtype=torch.float32, device=logits.device
-        )   # [B, L]
+        )
         tmask[torch.arange(len(inds)), inds] = 1.0
 
-        # Positive logits are those who correspond to a match
         positive_logits = -logits.masked_fill(~positive_map, 0)
         negative_logits = logits
         other_entity_neg_term = negative_logits.masked_fill(~(other_positive_map>0), 0)
@@ -671,17 +644,12 @@ class SetCriterion(nn.Module):
         pos_pron_term = pron_positive_logits.sum(2)
         pos_rel_term = rel_positive_logits.sum(2)
 
-        # number of the token
         nb_modi_pos_token = (modi_positive_map>0).sum(2) + 1e-6
         nb_pron_pos_token = (pron_positive_map>0).sum(2) + 1e-6
         nb_rel_pos_token = (rel_positive_map>0).sum(2) + 1e-6
 
-        ###############################
-        # NOTE loss1: object --> text #
-        ###############################
         boxes_with_pos = positive_map.any(2)
         pos_term = positive_logits.sum(2)
-        # note negative term
         neg_term = (negative_logits+other_entity_neg_term).logsumexp(2)
         nb_pos_token = positive_map.sum(2) + 1e-6
         entropy = -torch.log(nb_pos_token+1e-6) / nb_pos_token
@@ -694,9 +662,6 @@ class SetCriterion(nn.Module):
         ).masked_fill(~boxes_with_pos, 0)
         box_to_token_loss = (box_to_token_loss_ * mask).sum()
 
-        ###############################
-        # NOTE loss2: text --> object #
-        ###############################
         tokens_with_pos = (positive_map + (modi_positive_map>0) + (pron_positive_map>0) + (rel_positive_map>0)).any(1)
         tmask[positive_map.any(1)] = 1.0
         tmask[(modi_positive_map>0).any(1)] = 0.2
@@ -708,7 +673,6 @@ class SetCriterion(nn.Module):
         pos_modi_term = modi_positive_logits.sum(1)
         pos_pron_term = pron_positive_logits.sum(1)
         pos_rel_term = rel_positive_logits.sum(1)
-        # note
         pos_term = pos_term + pos_modi_term + pos_pron_term + pos_rel_term
 
         neg_term = negative_logits.logsumexp(1)
@@ -721,13 +685,11 @@ class SetCriterion(nn.Module):
         ).masked_fill(~tokens_with_pos, 0)
         token_to_box_loss = (token_to_box_loss * tmask).sum()   
 
-        # total loss
         tot_loss = (box_to_token_loss + token_to_box_loss) / 2
         return {"loss_sem_align": tot_loss / num_boxes}
 
 
     def _get_src_permutation_idx(self, indices):
-        # permute predictions following indices
         batch_idx = torch.cat([
             torch.full_like(src, i) for i, (src, _) in enumerate(indices)
         ])
@@ -735,20 +697,18 @@ class SetCriterion(nn.Module):
         return batch_idx, src_idx
 
     def _get_tgt_permutation_idx(self, indices):
-        # permute targets following indices
         batch_idx = torch.cat([
             torch.full_like(tgt, i) for i, (_, tgt) in enumerate(indices)
         ])
         tgt_idx = torch.cat([tgt for (_, tgt) in indices])
         return batch_idx, tgt_idx
     
-    # BRIEF get loss.
     def get_loss(self, loss, outputs, targets, indices, num_boxes, auxi_indices, **kwargs):
         loss_map = {
-            'boxes': self.loss_boxes,      # box loss
-            'masks': self.loss_masks,      # mask loss
-            'labels': self.loss_pos_align, # position alignment
-            'contrastive_align': self.loss_sem_align   # semantic alignment
+            'boxes': self.loss_boxes,
+            'masks': self.loss_masks,
+            'labels': self.loss_pos_align,
+            'contrastive_align': self.loss_sem_align
         }
         assert loss in loss_map, f'do you really want to compute {loss} loss?'
         return loss_map[loss](outputs, targets, indices, num_boxes, auxi_indices, **kwargs)
@@ -761,10 +721,8 @@ class SetCriterion(nn.Module):
              outputs: dict of tensors
              targets: list of dicts, such that len(targets) == batch_size.
         """
-        # STEP Retrieve the matching between outputs and targets
         indices = self.matcher(outputs, targets)
 
-        # auxi object
         auxi_target = [
             {
                 "labels": targets[b]["labels"],
@@ -773,8 +731,7 @@ class SetCriterion(nn.Module):
             }
             for b in range(outputs["pred_boxes"].shape[0])
         ]
-        # auxi_indices = self.matcher(outputs, auxi_target)
-        auxi_indices = None  # avoid bugs
+        auxi_indices = None
 
         num_boxes = sum(len(inds[1]) for inds in indices)
         num_boxes = torch.as_tensor(
@@ -784,7 +741,6 @@ class SetCriterion(nn.Module):
         if is_dist_avail_and_initialized():
             torch.distributed.all_reduce(num_boxes)
 
-        # Compute all the requested losses
         losses = {}
         for loss in self.losses:
             losses.update(self.get_loss(
@@ -793,27 +749,24 @@ class SetCriterion(nn.Module):
 
         return losses, indices
 
-# BRIEF loss
 def compute_hungarian_loss(end_points, num_decoder_layers, set_criterion,
                            query_points_obj_topk=5):
     """Compute Hungarian matching loss containing CE, bbox and giou."""
     prefixes = ['last_'] + [f'{i}head_' for i in range(num_decoder_layers - 1)]
-    prefixes = ['proposal_'] + prefixes     # 6+1: 'proposal_'  'last_' '0head_'  '1head_'  '2head_'  '3head_'  '4head_'
+    prefixes = ['proposal_'] + prefixes
     is_multi_mask = "proposal_pred_masks" in end_points
 
-    # STEP target GT box
     gt_center = end_points['center_label'][:, :, 0:3]
     gt_size = end_points['size_gts']
     gt_labels = end_points['sem_cls_label']
     gt_bbox = torch.cat([gt_center, gt_size], dim=-1)
     gt_masks = end_points['gt_masks']
-    # text
-    positive_map = end_points['positive_map']               # main obj.
-    modify_positive_map = end_points['modify_positive_map'] # attribute(modify)
-    pron_positive_map = end_points['pron_positive_map']     # pron
-    other_entity_map = end_points['other_entity_map']       # other(auxi)
-    rel_positive_map = end_points['rel_positive_map']       # relation
-    box_label_mask = end_points['box_label_mask']           # (132,) target object mask
+    positive_map = end_points['positive_map']
+    modify_positive_map = end_points['modify_positive_map']
+    pron_positive_map = end_points['pron_positive_map']
+    other_entity_map = end_points['other_entity_map']
+    rel_positive_map = end_points['rel_positive_map']
+    box_label_mask = end_points['box_label_mask']
     auxi_entity_positive_map = end_points['auxi_entity_positive_map']
     auxi_box = end_points['auxi_box']
 

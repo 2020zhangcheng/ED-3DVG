@@ -1,5 +1,5 @@
 # 对称等变多视图共识蒸馏框架
-3D 视觉定位（3DVG）旨在根据自然语言在 3D 场景中定位目标物体。尽管近年来取得了显著进展，现有方法在对称视图变换下依然十分脆弱：在镜像场景的同时互换空间方位词（如 “left” 与 “right”），往往会使原本正确的预测偏移至干扰物体。数据增强仅在每个视图上独立施加硬标签监督，既无法约束跨视图一致性，也容易过拟合视角相关的局部噪声。而多视图集成虽能缓解这一问题，却带来了沉重的推理开销。
+3D 视觉定位（3DVG）旨在根据自然语言在 3D 场景中定位目标物体。尽管近年来取得了显著进展，现有方法在对称视图变换下依然十分脆弱：在镜像场景的同时互换空间方位词（如 “left” 与 “right”），往往会使原本正确的预测偏移至干扰物体。数据增强仅在每个视图上独立施加硬监督，既无法约束跨视图一致性，也容易过拟合视角相关的局部噪声。而多视图集成虽能缓解这一问题，却带来了沉重的推理开销。
 为此，我们提出多视图共识蒸馏（Multi-View Consensus Distillation），一种架构无关的后训练框架，将多视图共识内化至单次前向推理中。首先，我们通过语言条件化的对称变换构造语义合法的配对场景–文本视图。接着，指数移动平均（EMA）教师模型聚合这些视图上的预测，生成更平滑的共识监督信号：等变 3D 边界框与不变语义原型。最后，我们设计了一种门控蒸馏策略，仅当该共识优于学生预测时，才将其迁移至学生模型。推理阶段学生模型独立运行，无需任何额外计算开销。在 ScanRefer、Nr3D 和 Sr3D 上基于多种强3DVG 方法的实验表明，我们的方法显著提升了定位精度、增强了多视图预测一致性，并以单视图推理开销超越了多视图集成的性能。
 
 结果：
@@ -8,7 +8,16 @@
 3. Sr3D
 
 
-3D visual grounding (3DVG) localizes target objects in 3D scenes from natural language. Despite recent progress, existing methods remain fragile under symmetric view transformations: mirroring a scene while swapping spatial terms like ``left'' and ``right'' often shifts correct predictions to distractors. Standard data augmentation supervises each view independently without enforcing cross-view consistency, whereas multi-view ensembling mitigates this at heavy inference overhead. To address this, we propose \textbf{Multi-View Consensus Distillation}, an architecture-agnostic post-training framework that internalizes multi-view consensus into a single forward pass. First, we construct semantically valid paired scene-text views via language-conditioned symmetry transformations. Next, an Exponential Moving Average (EMA) teacher aggregates predictions across these views into smoother consensus supervision: an equivariant 3D bounding box and an invariant semantic prototype. Finally, we design a gated distillation strategy that transfers this consensus only when it outperforms the student's prediction. During inference, the student runs standalone, requiring no additional computation. Experiments on ScanRefer, Nr3D, and Sr3D across multiple strong 3DVG baselines show that our method significantly improves grounding accuracy, enhances multi-view prediction consistency, and surpasses multi-view ensembling at single-view inference cost.
+3D visual grounding (3DVG) localizes target objects in 3D scenes from natural language. Despite recent progress, existing methods remain fragile under valid transformations: rotating a scene or mirroring it while swapping spatial terms like ``left'' and ``right'' often shifts correct predictions to distractors. Data augmentation supervises each view independently without enforcing cross-view consistency. Multi-view ensembling improves consistency but incurs heavy inference cost. To address this, we propose \textbf{Multi-View Consensus Distillation}, an architecture-agnostic post-training framework that internalizes multi-view consensus into a single forward pass. First, we construct semantically valid paired scene-text views via language-conditioned symmetry transformations. Next, an Exponential Moving Average (EMA) teacher aggregates predictions across these views into consensus supervision: an equivariant 3D bounding box and an invariant semantic prototype. Finally, the consensus is distilled to the student only when it is more accurate than the student's prediction. During inference, the student runs alone with no extra cost. Experiments on ScanRefer, Nr3D, and Sr3D with N strong 3DVG methods show that our method improves grounding accuracy by up to A%, reduces cross-view inconsistency by Z%, and outperforms multi-view ensembling at single-view inference cost.
+
+第二段：
+通常，现有 3DVG 方法大多遵循如下范式：先将点云和文本描述编码为视觉与文本 token，再通过多模态 Transformer 进行融合，最后预测一组候选框（proposal 或 object query）及其与文本的对齐分数，并选择得分最高的候选作为目标。尽管多数现有工作致力于通过更复杂的注意力机制和多任务学习策略来增强点云与文本的深度交互，却往往忽视了模型在同一场景等价视图下的预测一致性。
+
+具体而言，3D 场景存在语义合法的变换，例如旋转场景，或者镜像场景并同时互换描述中的“left”与“right”。这些变换改变了物体坐标，但不会改变指代目标。然而我们观察到，现有模型在这类变换下十分脆弱，常将原本正确的预测偏移到干扰物上（图 1）。例如，PV-Ground [shang2026pv] 在 ScanRefer Multiple 子集上的不一致率达到 29.4%，即 29.4% 的原本正确预测在变换后变为错误。这表明当前模型并没有一致地理解空间关系，而是在一定程度上依赖特定视图的线索。一种直接的补救思路是采用标准数据增强，将上述视图变换引入训练过程。然而，即便经过此类增强训练，模型的不一致率仍高达 25.6%，因为标准数据增强仅孤立地监督每个视图，并未约束跨视图一致性。另一种思路是在模型结构或推理阶段利用多视图信息。多视图与视角感知方法 [huang2022mvt, guo2023viewrefer, shi2024vppnet] 通过融合多朝向特征或预测说话人视角来缓解视角敏感性，但需要修改网络结构或引入辅助的视角监督；测试时集成 [unal2024concretenet, puny2022frame] 通过对变换视图的预测取平均来直接提升跨视图一致性，但推理开销会随视图数量线性增长。
+
+为解决上述问题，我们提出 ED-3DVG，一种架构无关的等变蒸馏框架，将多视图共识内化到单次前向推理中。ED-3DVG 可对预训练的 3DVG 模型进行轻量级后训练，无需修改网络结构，也不增加推理开销。具体而言，我们首先通过语言条件化的对称变换构造语义合法的场景–文本视图，同时变换 3D 场景与描述中对应的空间方位词。接着，指数移动平均（EMA）教师 [tarvainen2017meanteacher] 对齐并聚合各视图上的预测，生成共识监督：一个等变 3D 边界框和一个不变语义原型。一方面，等变 3D 共识框显式约束了框回归的几何等变性，同时降低了单视图定位方差，提供比硬真值框更平滑的回归目标。另一方面，不变语义原型在归一化跨模态嵌入空间中聚合跨视图的目标表示，促使模型学习跨视图一致的目标语义，从而更有效地将目标与同类干扰物区分开来。此外，只有当共识相对真值比学生自身的预测更准确时，才将其蒸馏给学生；这不仅防止了弱视图拖累强视图，也使学生在单次前向推理中超越测试时集成的性能。
+
+
 
 ```mermaid
 flowchart LR

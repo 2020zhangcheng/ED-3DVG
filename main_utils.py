@@ -50,7 +50,7 @@ def parse_option():
 
     # Transformer
     parser.add_argument('--num_encoder_layers', default=3, type=int)
-    parser.add_argument('--num_decoder_layers', default=6, type=int)    # 6
+    parser.add_argument('--num_decoder_layers', default=6, type=int)
     parser.add_argument('--self_position_embedding', default='loc_learned',
                         type=str, help='(none, xyz_learned, loc_learned)')
     parser.add_argument('--self_attend', action='store_true')
@@ -79,6 +79,8 @@ def parse_option():
     parser.add_argument('--rel_synonym_prob', type=float, default=0.0)
     parser.add_argument('--bucket_b_d4_reflect', action='store_true')
     parser.add_argument('--bucket_c_exact_d4', action='store_true')
+    parser.add_argument('--anchored_d4', action='store_true',
+                        help='unlock full 7 non-identity D4 transforms for explicitly anchored Bucket A/B utterances')
     parser.add_argument('--scale_jitter', type=float, default=0.02)
     parser.add_argument('--color_aug_v2', action='store_true')
     parser.add_argument('--standard_aug', action='store_true',
@@ -142,13 +144,11 @@ def parse_option():
                         help='Dump dir to save model checkpoint')
     parser.add_argument('--exp', default='exp',
                         help='exp name to save model checkpoint')
-    parser.add_argument('--print_freq', type=int, default=10)  # batch-wise
-    parser.add_argument('--save_freq', type=int, default=10)  # epoch-wise
-    parser.add_argument('--val_freq', type=int, default=5)  # epoch-wise
+    parser.add_argument('--print_freq', type=int, default=10)
+    parser.add_argument('--save_freq', type=int, default=10)
+    parser.add_argument('--val_freq', type=int, default=5)
 
-    # others
-    # torch.distributed.launch / torchrun pass --local-rank (hyphen);
-    # keep --local_rank for backward compatibility.
+    # Keep --local_rank for compatibility with older launchers.
     parser.add_argument('--local_rank', '--local-rank', type=int, default=-1,
                         help='local rank for DistributedDataParallel')
     parser.add_argument("--rng_seed", type=int, default=111, help='manual seed')
@@ -186,7 +186,6 @@ def _align_state_dict_prefix(model, state_dict):
     return state_dict
 
 
-# BRIEF load checkpoint.
 def _load_state_dict(args, model, state_dict, tag=''):
     """``load_state_dict`` that aligns prefixes and reports matched/mismatched keys."""
     state_dict = _align_state_dict_prefix(model, state_dict)
@@ -246,15 +245,27 @@ def load_checkpoint(args, model, optimizer, scheduler):
         if checkpoint.get('optimizer') is not None:
             optimizer.load_state_dict(checkpoint['optimizer'])
         if checkpoint.get('scheduler') is not None and scheduler is not None:
-            # keep the horizon of the *current* run (--max_epoch may have been
-            # extended since the checkpoint was written)
+            # keep the horizon / decay milestones of the *current* run
+            # (--max_epoch / --lr_decay_epochs may have been changed on resume)
             cur_tmax = getattr(scheduler, 'T_max', None)
+            cur_milestones = (
+                copy.deepcopy(scheduler.milestones)
+                if hasattr(scheduler, 'milestones') else None
+            )
+            cur_gamma = getattr(scheduler, 'gamma', None)
             scheduler.load_state_dict(checkpoint['scheduler'])
             if cur_tmax is not None:
                 scheduler.T_max = cur_tmax
+            if cur_milestones is not None:
+                scheduler.milestones = cur_milestones
+            if cur_gamma is not None:
+                scheduler.gamma = cur_gamma
             if getattr(scheduler, 'last_epoch', 0) >= getattr(scheduler, 'T_max', 1e18):
                 print('   [WARN] the restored scheduler is already at the end of its '
                       'cosine horizon, the learning rate will stay at eta_min')
+            if cur_milestones is not None:
+                print(f"=> scheduler resumed at step {getattr(scheduler, 'last_epoch', -1)} "
+                      f"with active milestones={dict(scheduler.milestones)}, gamma={scheduler.gamma}")
         print(f"=> resumed from epoch {args.start_epoch - 1} "
               f"(next epoch {args.start_epoch})")
 
@@ -265,7 +276,6 @@ def load_checkpoint(args, model, optimizer, scheduler):
     torch.cuda.empty_cache()
 
 
-# BRIEF save model.
 def save_checkpoint(args, epoch, model, optimizer, scheduler, save_cur=False):
     """Save checkpoint if requested."""
     if save_cur or epoch % args.save_freq == 0:
@@ -477,12 +487,10 @@ def _expand_cons_ref(cons_ref, keep_idx, half):
 class BaseTrainTester:
     """Basic train/test class to be inherited."""
 
-    # logger.
     def __init__(self, args):
         """Initialize."""
-        name = args.log_dir.split('/')[-1]  # log_dir: './logs/eda', name: eda
+        name = args.log_dir.split('/')[-1]
         
-        # Create log dir
         args.log_dir = os.path.join(
             args.log_dir,
             ','.join(args.dataset),
@@ -491,16 +499,13 @@ class BaseTrainTester:
         )
         os.makedirs(args.log_dir, exist_ok=True)
 
-        # Create logger
         self.logger = setup_logger(
             output=args.log_dir, distributed_rank=dist.get_rank(),
             name=name
         )
 
-        # tensorboard
         self.tensorboard = record_tensorboard.TensorBoard(args.log_dir, distributed_rank=dist.get_rank())
 
-        # Save config file and initialize tb writer
         if dist.get_rank() == 0:
             path = os.path.join(args.log_dir, "config.json")
             with open(path, 'w') as f:
@@ -520,7 +525,6 @@ class BaseTrainTester:
         """Optional custom ``collate_fn`` (``None`` keeps the default one)."""
         return None
 
-    # BRIEF dataloader.
     def get_loaders(self, args):
         """Initialize data loaders."""
         def seed_worker(worker_id):
@@ -529,17 +533,12 @@ class BaseTrainTester:
             random.seed(worker_seed)
             np.random.seed(np.random.get_state()[1][0] + worker_id)
 
-        # Datasets
         train_dataset, test_dataset = self.get_datasets(args)
         
-        # Samplers and loaders
         g = torch.Generator()
         g.manual_seed(0)
 
-        # Prefetch deeper: the pipeline otherwise stalls the GPU at every step
-        # boundary. Workers are kept alive across epochs for training only, so
-        # the validation pass does not leave a second pool of idle processes
-        # (each worker holds a copy-on-write view of the whole dataset).
+        # Keep workers persistent for training only to avoid a second idle pool during val.
         nw = int(getattr(args, 'num_workers', 0))
         loader_kwargs = dict(
             num_workers=nw,
@@ -554,8 +553,6 @@ class BaseTrainTester:
         else:
             train_sampler = DistributedSampler(train_dataset)
             if getattr(args, 'dual_view', False):
-                # One batch carries the clean and the augmented view of the same
-                # samples; ``split_view_batch`` separates them in the loop.
                 train_loader = DataLoader(
                     train_dataset,
                     batch_sampler=DualViewBatchSampler(train_sampler, args.batch_size),
@@ -567,7 +564,7 @@ class BaseTrainTester:
                 train_loader = DataLoader(
                     train_dataset,
                     batch_size=args.batch_size,
-                    shuffle=False,      # TODO 
+                    shuffle=False,
                     sampler=train_sampler,
                     drop_last=True,
                     generator=g,
@@ -698,10 +695,8 @@ class BaseTrainTester:
         return optimizer
 
 
-    # BRIEF main training/testing
     def main(self, args):
         """Run main training/testing pipeline."""
-        # Get loaders
         train_loader, test_loader = self.get_loaders(args)
         if not args.eval:
             n_data = len(train_loader.dataset)
@@ -709,16 +704,13 @@ class BaseTrainTester:
         n_data = len(test_loader.dataset)
         self.logger.info(f"length of testing dataset: {n_data}")
 
-        # Get model
         model = self.get_model(args)
 
-        # Get criterion
         criterion, set_criterion = self.get_criterion(args)
 
-        # Get optimizer
         optimizer = self.get_optimizer(args, model)
 
-        # Get scheduler (one step per *optimizer* update, i.e. per accumulation window)
+        # Step scheduler once per optimizer update (accumulation window).
         accum_steps = max(int(getattr(args, 'accum_steps', 1)), 1)
         if not args.eval:
             scheduler = get_scheduler(
@@ -726,16 +718,11 @@ class BaseTrainTester:
         else:
             scheduler = None
         
-        # Move model to devices
         if torch.cuda.is_available():
             if args.syncbn and torch.cuda.device_count() > 1:
                 model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
             model = model.cuda()
 
-        # note Distributed Data-Parallel Training (DDP)
-        # Every parameter takes part in the forward graph now that the unused
-        # ``text_query_proj`` branch is gone, so DDP does not have to search for
-        # unused parameters on every iteration.
         model = DistributedDataParallel(
             model, device_ids=[args.local_rank],
             output_device=args.local_rank,
@@ -743,14 +730,10 @@ class BaseTrainTester:
             find_unused_parameters=(args.model == 'MCLN'),
         )
 
-        # Check for a checkpoint
         if args.checkpoint_path:
             assert os.path.isfile(args.checkpoint_path)
             load_checkpoint(args, model, optimizer, scheduler)
         
-        # ##############################################
-        # NOTE [eval-only] Just eval and end execution #
-        # ##############################################
         if args.eval:
             print("Testing evaluation.....................")
             self.evaluate_one_epoch(
@@ -759,10 +742,6 @@ class BaseTrainTester:
             )
             return
 
-        # ##############################
-        # NOTE Training and Validation #
-        # ##############################
-        # AMP scaler (no-op when --amp is not given)
         if hasattr(torch.amp, 'GradScaler'):
             scaler = torch.amp.GradScaler('cuda', enabled=bool(getattr(args, 'amp', False)))
         else:  # pragma: no cover - older torch
@@ -783,9 +762,6 @@ class BaseTrainTester:
             )
 
         for epoch in range(args.start_epoch, args.max_epoch + 1):
-            # A DataLoader built from ``batch_sampler`` still exposes a
-            # SequentialSampler as ``.sampler``, which has no ``set_epoch``, so
-            # the dual-view sampler has to be preferred when present.
             batch_sampler = getattr(train_loader, 'batch_sampler', None)
             if batch_sampler is not None and hasattr(batch_sampler, 'set_epoch'):
                 batch_sampler.set_epoch(epoch)
@@ -793,7 +769,6 @@ class BaseTrainTester:
                 train_loader.sampler.set_epoch(epoch)
             tic = time.time()
 
-            # train *
             self.train_one_epoch(
                 epoch, train_loader, model,
                 criterion, set_criterion,
@@ -801,7 +776,6 @@ class BaseTrainTester:
                 ema_model=ema_model
             )
             
-            # log
             self.logger.info(
                 'epoch {}, total time {:.2f}, '
                 'lr_base {:.5f}, lr_pointnet {:.5f}'.format(
@@ -811,13 +785,10 @@ class BaseTrainTester:
                 )
             )
 
-            # save model every --save_freq epochs (independent of validation,
-            # so a crash costs at most save_freq epochs of work)
             if epoch % args.save_freq == 0:
                 if dist.get_rank() == 0:
                     save_checkpoint(args, epoch, model, optimizer, scheduler)
 
-            # validate every --val_freq epochs
             if epoch % args.val_freq == 0:
                 print("Test evaluation.......")
                 self.evaluate_one_epoch(
@@ -825,8 +796,7 @@ class BaseTrainTester:
                     model, criterion, set_criterion, args
                 )
 
-        # Training is over. Only rank 0 writes the shared last checkpoint;
-        # concurrent DDP writers can otherwise corrupt the file.
+        # Only rank 0 writes the shared checkpoint to avoid DDP corruption.
         saved_path = os.path.join(args.log_dir, 'ckpt_epoch_last.pth')
         if dist.get_rank() == 0:
             save_checkpoint(args, 'last', model, optimizer, scheduler, True)
@@ -873,8 +843,6 @@ class BaseTrainTester:
             if 'loss' in key or 'acc' in key or 'ratio' in key:
                 val = end_points[key]
                 if torch.is_tensor(val):
-                    # losses are 1-element tensors (num_boxes has shape [1]);
-                    # anything bigger is a per-query vector and is not logged
                     if val.numel() != 1:
                         continue
                     val = val.reshape(()).detach()
@@ -886,7 +854,6 @@ class BaseTrainTester:
         return stat_dict
 
 
-    # BRIEF Training
     def _forward_view(self, batch_data, model, criterion, set_criterion, args,
                       use_amp):
         """Forward one view and compute its grounding loss.
@@ -1248,14 +1215,11 @@ class BaseTrainTester:
                         for b_ema, b_stu in zip(ema_bufs, stu_bufs):
                             b_ema.copy_(b_stu)
 
-            # Accumulate statistics and print out
             stat_dict = self._accumulate_stats(stat_dict, end_points)
 
-            # print loss
             if (batch_idx + 1) % args.print_freq == 0:
-                # Terminal logs
                 self.logger.info(
-                    f'Train: [{epoch}][{batch_idx + 1}/{len(train_loader)}]  '  # Train: [30][2000/2432]
+                    f'Train: [{epoch}][{batch_idx + 1}/{len(train_loader)}]  '
                 )
                 self.logger.info(''.join([
                     f'{key} {float(stat_dict[key]) / (batch_idx + 1):.4f} \t'
@@ -1263,11 +1227,7 @@ class BaseTrainTester:
                     if ('loss' in key or key.startswith('cons_'))
                     and 'proposal_' not in key
                     and 'last_' not in key and 'head_' not in key
-                ])) # loss，loss_bbox，loss_ce，loss_sem_align，loss_giou，query_points_generation_loss
-
-                # # reset stat_dict
-                # for key in sorted(stat_dict.keys()):
-                #     stat_dict[key] = 0
+                ]))
                 
                 if dist.get_rank() == 0:
                     for key in self.tensorboard.item["train_loss"]:
@@ -1277,26 +1237,21 @@ class BaseTrainTester:
                         )
                     self.tensorboard.dump_tensorboard("train_loss", (epoch-1)*len(train_loader)+batch_idx+1)
 
-        # tensorboard
         if dist.get_rank() == 0:
-            # loss
             for key in self.tensorboard.item["train_loss"]:
                 self.tensorboard.item["train_loss"][key] = (
                     float(stat_dict[key]) / len(train_loader)
                     if key in stat_dict else 0.0
                 )
             self.tensorboard.dump_tensorboard("train_loss", (epoch-1)*len(train_loader)+batch_idx+1)
-            # lr
             self.tensorboard.item["train_lr"]["lr_base"] = optimizer.param_groups[0]['lr']
             self.tensorboard.item["train_lr"]["lr_pointnet"] = optimizer.param_groups[1]['lr']
             self.tensorboard.dump_tensorboard("train_lr", epoch)
 
-    # BRIEF eval 
     @torch.no_grad()
     def _main_eval_branch(self, batch_idx, batch_data, test_loader, model,
                           stat_dict,
                           criterion, set_criterion, args):
-        # Move to GPU
         batch_data = self._to_gpu(batch_data)
         inputs = self._get_inputs(batch_data)
         if "train" not in inputs:
@@ -1304,7 +1259,6 @@ class BaseTrainTester:
         else:
             inputs["train"] = False
 
-        # STEP Forward pass
         end_points = model(inputs)
 
         for key in batch_data:
@@ -1317,7 +1271,6 @@ class BaseTrainTester:
             if 'pred_size' in key:
                 end_points[key] = torch.clamp(end_points[key], min=1e-6)
 
-        # Accumulate statistics and print out
         stat_dict = self._accumulate_stats(stat_dict, end_points)
         if (batch_idx + 1) % args.print_freq == 0:
             self.logger.info(f'Eval: [{batch_idx + 1}/{len(test_loader)}]  ')

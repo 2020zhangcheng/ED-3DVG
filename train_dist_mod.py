@@ -12,15 +12,7 @@
 
 import os
 
-# A training step peaks within ~0.5-2 GiB of the card capacity, and the CUDA
-# caching allocator ends up holding a couple of GiB in blocks it cannot hand
-# out again ("reserved but unallocated") once the sample sizes start to vary.
-# That is what turns a tight but feasible batch into an out-of-memory error.
-# Expandable segments make those blocks reusable. It only changes the
-# allocator's virtual-memory mapping - kernels, dtypes and the order of every
-# floating point operation are untouched, so training stays numerically
-# identical. Overridable from the shell; must be set before the first CUDA
-# allocation, hence before ``import torch``.
+# Reuse reserved-but-unallocated CUDA blocks without changing numerical behavior.
 os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
 
 import numpy as np
@@ -65,7 +57,6 @@ def voxel_collate(batch):
 class TrainTester(BaseTrainTester):
     """Train/test a language grounder."""
 
-    # logger.
     def __init__(self, args, model_cfg=None, training=True):
         """Initialize."""
         super().__init__(args)
@@ -75,20 +66,17 @@ class TrainTester(BaseTrainTester):
         num_point_features=len(model_cfg.DATA_CONFIG.POINT_FEATURE_ENCODING.src_feature_list)
         self.data_processor = DataProcessor(model_cfg.DATA_PROCESSOR, pc_range, training, num_point_features)
 
-    # BRIEF Initialize dataset.
     def get_datasets(self, args):
         """Initialize datasets."""
 
-        dataset_dict = {}  # dict to use multiple datasets
+        dataset_dict = {}
         for dset in args.dataset:
             dataset_dict[dset] = 1
         if args.joint_det:
             dataset_dict['scannet'] = 10
         print('Loading datasets:', sorted(list(dataset_dict.keys())))
 
-        # Voxelisation is done per sample inside the DataLoader workers (it used
-        # to run serially in the training loop); the settings are the very same
-        # ones this class keeps for the fallback path.
+        # Build voxels in DataLoader workers using the same processor settings.
         voxelizer_kwargs = dict(
             voxelize=args.model != 'MCLN',
             voxelizer_cfg=self.model_cfg.DATA_PROCESSOR,
@@ -113,6 +101,7 @@ class TrainTester(BaseTrainTester):
                 rel_synonym_prob=getattr(args, 'rel_synonym_prob', 0.0),
                 bucket_b_d4_reflect=getattr(args, 'bucket_b_d4_reflect', False),
                 bucket_c_exact_d4=getattr(args, 'bucket_c_exact_d4', False),
+                anchored_d4=getattr(args, 'anchored_d4', False),
                 scale_jitter=getattr(args, 'scale_jitter', 0.02),
                 color_aug_v2=getattr(args, 'color_aug_v2', False),
                 bbox_jitter=not getattr(args, 'dual_view', False),
@@ -234,27 +223,22 @@ class TrainTester(BaseTrainTester):
             logger=self.logger,
         )
 
-        # NOTE Main eval branch
         test_loader = tqdm(test_loader, ascii=True)
         for batch_idx, batch_data in enumerate(test_loader):
-            # note forward and compute loss
             stat_dict, end_points = self._main_eval_branch(     
                 batch_idx, batch_data, test_loader, model, stat_dict,
                 criterion, set_criterion, args
             )
             if evaluator is not None:
                 for prefix in prefixes:
-                    # note only consider the last layer
                     if prefix != 'last_':
                         continue
 
-                    # evaluation
                     evaluator.evaluate(end_points, prefix)
 
         evaluator.synchronize_between_processes()
         if dist.get_rank() == 0:
             if evaluator is not None:
-                # tensorboard eval socre
                 s_25 = evaluator.dets[("last_", 0.25, 1, "bbs")] / max(evaluator.gts[("last_", 0.25, 1, "bbs")], 1)
                 s_50 = evaluator.dets[("last_", 0.5,  1, "bbs")] / max(evaluator.gts[("last_", 0.5,  1, "bbs")], 1)
                 c_25 = evaluator.dets[("last_", 0.25, 1, "bbf")] / max(evaluator.gts[("last_", 0.25, 1, "bbf")], 1)
@@ -264,7 +248,6 @@ class TrainTester(BaseTrainTester):
                 self.tensorboard.item["val_score"]["contrastive_0.25"] = c_25
                 self.tensorboard.item["val_score"]["contrastive_0.5"] = c_50
                 self.tensorboard.dump_tensorboard("val_score", epoch)
-                # tensorboard eval loss
                 for key in self.tensorboard.item["val_loss"]:
                     self.tensorboard.item["val_loss"][key] = float(stat_dict[key]) / len(test_loader)
                 self.tensorboard.dump_tensorboard("val_loss", epoch)
@@ -273,67 +256,51 @@ class TrainTester(BaseTrainTester):
         return None
 
 
-def seed_all(seed):
+def seed_all(seed, deterministic=False):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.enabled = True
-    torch.backends.cudnn.benchmark = False
-    torch.backends.cudnn.deterministic = True
+    if deterministic:
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+    else:
+        torch.backends.cudnn.deterministic = False
 
 
 if __name__ == '__main__':
-    # huggingface
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
-
-    # ------------------------------------------------------------------
-    # Speed switches that leave the objective and the data untouched:
-    #   * TF32 for the sparse 3D convs and the matmuls on Ampere+ (values are
-    #     stored as fp32, the multiplications use the 10-bit-mantissa
-    #     tensor-core path). Note the defaults of the two libraries differ:
-    #     cudnn already runs TF32 unless told otherwise, while spconv and
-    #     `matmul` default to strict fp32 - that is what gets enabled here.
-    #   * cudnn auto-tuning picks the fastest convolution algorithm.
-    # Set PERF_TF32=0 to leave every switch at the original defaults
-    # (cudnn.allow_tf32=True, matmul=False, spconv=False, benchmark=False).
-    # ------------------------------------------------------------------
-    _fast_math = '0'
-    if _fast_math:
-        torch.backends.cudnn.benchmark = True
-        torch.backends.cudnn.allow_tf32 = True      # already the torch default
-        torch.backends.cuda.matmul.allow_tf32 = True
-        try:
-            import spconv.constants as _spconv_constants
-            # read on every sparse-conv call, so it is safe to set it here
-            _spconv_constants.SPCONV_ALLOW_TF32 = True
-        except ImportError:      # spconv unavailable -> nothing to enable
-            pass
 
     opt = parse_option()
 
-    # Prefer env vars set by torchrun / torch.distributed.launch
     if 'LOCAL_RANK' in os.environ:
         opt.local_rank = int(os.environ['LOCAL_RANK'])
     elif opt.local_rank < 0:
         opt.local_rank = 0
 
-    # distributed
     torch.cuda.set_device(opt.local_rank)
-    # A healthy all-reduce takes milliseconds, so this timeout only ever fires
-    # when a rank is really stuck (dead DataLoader worker, a frozen process).
-    # Failing after 10 minutes lets the launcher restart from the last
-    # checkpoint instead of hanging for the 90 minutes it used to.
     nccl_timeout = int(os.environ.get('NCCL_TIMEOUT', '600'))
-    # https://github.com/open-mmlab/mmcv/issues/1969#issuecomment-1304721237
     torch.distributed.init_process_group(
         backend='nccl', init_method='env://',
         timeout=datetime.timedelta(seconds=nccl_timeout)
     )
     
-    # process_seed = opt.rng_seed + dist.get_rank()
-    # seed_all(process_seed)
-    # print(f'Random seed: {process_seed} (base={opt.rng_seed}, rank={dist.get_rank()})')
+    process_seed = opt.rng_seed + dist.get_rank()
+    seed_all(process_seed, deterministic=bool(opt.eval))
+    print(f'Random seed: {process_seed} (base={opt.rng_seed}, rank={dist.get_rank()}, eval={bool(opt.eval)})')
+
+    # Enable TF32 and cuDNN benchmark during training; disabled under --eval (override via PERF_TF32=0).
+    _fast_math = (not opt.eval) and (os.environ.get('PERF_TF32', '1') == '1')
+    if _fast_math:
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        try:
+            import spconv.constants as _spconv_constants
+            _spconv_constants.SPCONV_ALLOW_TF32 = True
+        except ImportError:
+            pass
 
     cfg_from_yaml_file('wandb_config.yaml', model_cfg)
 

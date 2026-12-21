@@ -187,21 +187,18 @@ class VoxelBackBone8x(nn.Module):
         )
 
         self.conv2 = spconv.SparseSequential(
-            # [1600, 1408, 41] <- [800, 704, 21]
             block(64, 64, 3, norm_fn=norm_fn, stride=2, padding=1, indice_key='spconv2', conv_type='spconv'),
             block(64, 64, 3, norm_fn=norm_fn, padding=1, indice_key='subm2'),
             block(64, 64, 3, norm_fn=norm_fn, padding=1, indice_key='subm2'),
         )
 
         self.conv3 = spconv.SparseSequential(
-            # [800, 704, 21] <- [400, 352, 11]
             block(64, 128, 3, norm_fn=norm_fn, stride=2, padding=1, indice_key='spconv3', conv_type='spconv'),
             block(128, 128, 3, norm_fn=norm_fn, padding=1, indice_key='subm3'),
             block(128, 128, 3, norm_fn=norm_fn, padding=1, indice_key='subm3'),
         )
 
         self.conv4 = spconv.SparseSequential(
-            # [400, 352, 11] <- [200, 176, 5]
             block(128, 128, 3, norm_fn=norm_fn, stride=2, padding=(0, 1, 1), indice_key='spconv4', conv_type='spconv'),
             block(128, 128, 3, norm_fn=norm_fn, padding=1, indice_key='subm4'),
             block(128, 128, 3, norm_fn=norm_fn, padding=1, indice_key='subm4'),
@@ -210,7 +207,6 @@ class VoxelBackBone8x(nn.Module):
         last_pad = 0
         last_pad = self.model_cfg.get('last_pad', last_pad)
         self.conv_out = spconv.SparseSequential(
-            # [200, 150, 5] -> [200, 150, 2]
             spconv.SparseConv3d(128, 64, (3, 1, 1), stride=(2, 1, 1), padding=last_pad,
                                 bias=False, indice_key='spconv_down2'),
             norm_fn(64),
@@ -251,8 +247,6 @@ class VoxelBackBone8x(nn.Module):
         x_conv3 = self.conv3(x_conv2)
         x_conv4 = self.conv4(x_conv3)
 
-        # for detection head
-        # [200, 176, 5] -> [200, 176, 2]
         out = self.conv_out(x_conv4)
 
         batch_dict.update({
@@ -392,11 +386,11 @@ class VoxelSetAbstraction(nn.Module):
 
             cur_x_idxs = x_idxs[bs_mask]
             cur_y_idxs = y_idxs[bs_mask]
-            cur_bev_features = bev_features[k].permute(1, 2, 0)  # (H, W, C)
+            cur_bev_features = bev_features[k].permute(1, 2, 0)
             point_bev_features = bilinear_interpolate_torch(cur_bev_features, cur_x_idxs, cur_y_idxs)
             point_bev_features_list.append(point_bev_features)
 
-        point_bev_features = torch.cat(point_bev_features_list, dim=0)  # (N1 + N2 + ..., C)
+        point_bev_features = torch.cat(point_bev_features_list, dim=0)
         return point_bev_features
 
     def sectorized_proposal_centric_sampling(self, roi_boxes, points):
@@ -430,7 +424,7 @@ class VoxelSetAbstraction(nn.Module):
         """
         batch_size = batch_dict['batch_size']
         if self.model_cfg.POINT_SOURCE == 'raw_points':
-            src_points = batch_dict['points'][:, 1:4].view(batch_size, -1, 3)  # (B, N, 3)
+            src_points = batch_dict['points'][:, 1:4].view(batch_size, -1, 3)
             batch_indices = batch_dict['points'][:, 0].long()
         elif self.model_cfg.POINT_SOURCE == 'voxel_centers':
             src_points = common_utils.get_voxel_centers(
@@ -443,14 +437,13 @@ class VoxelSetAbstraction(nn.Module):
         else:
             raise NotImplementedError
 
-        # batchwise FPS ！！！
         if self.model_cfg.SAMPLE_METHOD == 'FPS':
             inds = pointnet2_stack_utils.farthest_point_sample(
                 src_points.contiguous(), self.model_cfg.NUM_KEYPOINTS
             ).long()
 
         expanded_inds = inds.unsqueeze(-1).expand(batch_size, -1, 3)
-        keypoints = src_points.gather(dim=1, index=expanded_inds)  # (B, M, 3)
+        keypoints = src_points.gather(dim=1, index=expanded_inds)
         batch_dict['inds'] = inds
 
         if len(keypoints.shape) == 3:
@@ -558,8 +551,18 @@ class VoxelSetAbstraction(nn.Module):
             point_features_list.append(pooled_features)
 
         for k, src_name in enumerate(self.SA_layer_names):
-            cur_coords = batch_dict['multi_scale_3d_features'][src_name].indices
-            cur_features = batch_dict['multi_scale_3d_features'][src_name].features.contiguous()
+            sp_tensor = batch_dict['multi_scale_3d_features'][src_name]
+            cur_coords = sp_tensor.indices
+            cur_features = sp_tensor.features
+            # Ball query truncates neighbors in storage order; spconv row order is unstable.
+            if cur_coords.shape[0] > 1:
+                sz, sy, sx = [int(v) for v in sp_tensor.spatial_shape]
+                c = cur_coords.to(torch.int64)
+                sort_key = ((c[:, 0] * sz + c[:, 1]) * sy + c[:, 2]) * sx + c[:, 3]
+                order = torch.argsort(sort_key)
+                cur_coords = cur_coords[order]
+                cur_features = cur_features[order]
+            cur_features = cur_features.contiguous()
 
             xyz = common_utils.get_voxel_centers(
                 cur_coords[:, 1:4], downsample_times=self.downsample_times_map[src_name],

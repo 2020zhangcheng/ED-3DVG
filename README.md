@@ -1,5 +1,8 @@
 # ConsensusDistillation: Symmetry-Equivariant Multi-View Consensus for 3D Visual Grounding
 
+3D 视觉定位（3DVG）旨在根据自然语言在 3D 场景中定位目标物体。尽管近年来取得了显著进展，现有方法在对称视图变换下依然十分脆弱：在镜像场景的同时互换空间方位词（如 “left” 与 “right”），往往会使原本正确的预测偏移至干扰物体。数据增强仅在每个视图上独立施加硬监督，既无法约束跨视图一致性，也容易过拟合视角相关的局部噪声。而多视图集成虽能缓解这一问题，却带来了沉重的推理开销。
+为此，我们提出多视图共识蒸馏（Multi-View Consensus Distillation），一种架构无关的后训练框架，将多视图共识内化至单次前向推理中。首先，我们通过语言条件化的对称变换构造语义合法的配对场景–文本视图。接着，指数移动平均（EMA）教师模型聚合这些视图上的预测，生成更平滑的共识监督信号：等变 3D 边界框与不变语义原型。最后，我们设计了一种门控蒸馏策略，仅当该共识优于学生预测时，才将其迁移至学生模型。推理阶段学生模型独立运行，无需任何额外计算开销。在 ScanRefer、Nr3D 和 Sr3D 上基于多种强3DVG 方法的实验表明，我们的方法显著提升了定位精度、增强了多视图预测一致性，并以单视图推理开销超越了多视图集成的性能。
+
 Built upon single-stage [PV-Ground](https://github.com/AaNnWwTt/PV-Ground), this repository implements symmetry-equivariant multi-view 3D box consensus distillation (`L_box`) for **ScanRefer** and **NR3D** with zero extra inference overhead.
 
 ![Qualitative Comparison under Chirality Word Swap and Scene Mirroring](assets/chirality_comparison.png)

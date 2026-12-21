@@ -26,10 +26,18 @@ class GumbelSampling(nn.Module):
         x = x + self.dropout(x_attn)
         x = self.norm(x)
 
-        sample_weights = self.sampler(x) # [bz, N, sampling_n]
+        sample_weights = self.sampler(x)
 
         batch_size, num_points, sampling_n = sample_weights.shape
         logits = sample_weights.transpose(1, 2).contiguous()
-        attn = F.gumbel_softmax(logits.reshape(-1, num_points), tau=tau, hard=hard)
+        flat_logits = logits.reshape(-1, num_points)
+        if self.training:
+            attn = F.gumbel_softmax(flat_logits, tau=tau, hard=hard)
+        else:
+            attn = F.softmax(flat_logits / tau, dim=-1)
+            if hard:
+                index = attn.argmax(dim=-1, keepdim=True)
+                y_hard = torch.zeros_like(attn).scatter_(-1, index, 1.0)
+                attn = y_hard - attn.detach() + attn
         attn = attn.reshape(batch_size, sampling_n, num_points)
         return attn

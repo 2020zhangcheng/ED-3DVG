@@ -63,18 +63,14 @@ def _load_or_build_cached_annos(cache_path, signature, builder_fn):
         pass
     return annos
 
-# Words that encode handedness from the viewer's point of view. A reflection
-# across the YZ plane (x -> -x) turns "left" into "right", so a mirrored scene
-# is only label-consistent if these words are swapped as well.
+# Handedness terms swapped under yz-plane reflection (x -> -x).
 _CHIRALITY_WORDS = {
     'left': 'right', 'right': 'left',
     'leftmost': 'rightmost', 'rightmost': 'leftmost',
 }
 _CHIRALITY_RE = re.compile(r'\b(leftmost|rightmost|left|right)\b', re.I)
 
-# Adverbial "right" modifiers (e.g. "right next to", "right behind",
-# "right in front of") express immediacy/precision rather than handedness
-# and must NOT be flipped to "left" unless preceded by a handedness cue.
+# Skip adverbial uses of "right" (e.g., "right next to") unless preceded by a handedness cue.
 _ADV_RIGHT_NEXT = frozenset({
     'next', 'behind', 'above', 'under', 'below', 'beside', 'near', 'by',
     'on', 'at', 'across', 'opposite', 'against', 'between', 'inside',
@@ -89,20 +85,55 @@ _ADV_RIGHT_IN_FRONT_RE = re.compile(r'^in\s+front\b', re.I)
 _ADV_RIGHT_NEXT_WORD_RE = re.compile(r'^([a-z]+)\b', re.I)
 _PREV_TOKEN_RE = re.compile(r'([a-z]+|[^\s\w])\s*$', re.I)
 
-# Words whose meaning depends on the viewer's frame of reference. A sentence
-# containing any of them must not be rotated or reflected.
+# Viewer-relative spatial keywords excluded from unconstrained rotations/reflections.
 _VIEW_DEP_WORDS = frozenset({
     'front', 'behind', 'back', 'left', 'right', 'facing',
     'leftmost', 'rightmost', 'looking', 'across',
 })
 
-# Discrete D4 group actions encoded as (yz_flip, theta_z) applied in order:
-# first optionally negate x (x -> -x), then rotate around +z by theta_z.
+# Discrete D4 ops encoded as (yz_flip, theta_z): optional x->-x then +z rotation.
 _D4_REFLECTIONS = ((True, 0.0), (True, 90.0), (True, 180.0), (True, 270.0))
 _D4_NON_IDENTITY = (
     (False, 90.0), (False, 180.0), (False, 270.0),
     (True, 0.0), (True, 90.0), (True, 180.0), (True, 270.0),
 )
+_D4_PURE_ROTATIONS = ((False, 90.0), (False, 180.0), (False, 270.0))
+
+_EXPLICIT_OBS_ANCHOR_RE = re.compile(
+    r'\b(?:'
+    r'facing|looking\s+(?:at|toward|towards|into|from|to)|look\s+(?:at|toward)|'
+    r'standing|walking|entering|upon\s+entering|sitting|'
+    r'when\s+you\s+(?:enter|walk|stand|look|face|sit|come)|'
+    r'if\s+you\s+(?:enter|walk|stand|look|face|sit|are\s+facing|are\s+looking|are\s+standing)|'
+    r'from\s+(?:the\s+)?(?:door|doorway|entrance|entryway|hallway)|'
+    r'with\s+(?:your|its)\s+back\s+to|back\s+to\s+the'
+    r')\b',
+    re.I,
+)
+_LANDMARK_ANCHOR_RE = re.compile(
+    r'\b(?:in\s+front\s+of|behind|across\s+from|opposite(?:\s+(?:to|of|from))?|'
+    r'(?:to|on)\s+the\s+(?:left|right)\s+of)\s+(?:the|a|an)\s+'
+    r'(?:bed|desk|table|couch|sofa|tv|television|monitor|screen|sink|toilet|bathtub|tub|'
+    r'fridge|refrigerator|stove|oven|microwave|counter|cabinet|dresser|nightstand|bookshelf|'
+    r'shelf|window|door|doorway|whiteboard|blackboard|chalkboard|mirror|board|piano|fireplace|'
+    r'bench|printer|copier|wash(?:er|ing)|dryer|vanity|urinal|stall|curtain|radiator|heater|ac)\b',
+    re.I,
+)
+_GLOBAL_FRAME_EXCLUDE_RE = re.compile(
+    r'\b(?:'
+    r'(?:left|right|front|back)\s+(?:side|corner|wall|part|end|half)\s+of\s+the\s+room|'
+    r'(?:back|front)\s+(?:left|right)\s+of\s+the\s+room|'
+    r'northern|southern|eastern|western|north|south|east|west'
+    r')\b',
+    re.I,
+)
+
+
+def _has_explicit_anchor(caption):
+    """Return True if caption fixes a local observer or landmark frame (safe for full D4)."""
+    if _GLOBAL_FRAME_EXCLUDE_RE.search(caption):
+        return False
+    return bool(_EXPLICIT_OBS_ANCHOR_RE.search(caption) or _LANDMARK_ANCHOR_RE.search(caption))
 
 
 def _iter_chirality_matches(caption):
@@ -187,12 +218,7 @@ def _shift_char_span(span, edits):
         return [start, end]
     return [_map_span_start(start, edits), _map_span_end(end, edits)]
 
-# Paraphrases for view-dependent words that are NOT handedness words. Every
-# replacement below already occurs in the training set (ScanRefer train sentence
-# counts: in front of 2690 / ahead of 14 / behind 1550 / in back of 6 /
-# on the back of 38 / facing 1758 / looking at 27 / across from 323 /
-# opposite ~15 as a preposition), and each pair means the same spatial relation,
-# so the geometry, the boxes and the target stay valid.
+# Non-chiral view-dependent paraphrases.
 _VIEW_SYNONYMS = {
     'in front of': ['ahead of'],
     'ahead of': ['in front of'],
@@ -209,16 +235,13 @@ _VIEW_SYNONYMS = {
     'opposite': ['across from'],
 }
 
-# Longest phrase first, so "in front of" wins over "front", "on the back of"
-# over "back", "across from" over "across" and "facing towards" over "facing".
-# Hyphenated compounds ("front-facing") are excluded by the lookarounds.
+# Match longest phrases first; exclude hyphenated compounds.
 _VIEW_SYN_RE = re.compile(
     r'(?<![a-z\-])(?:' + '|'.join(
         re.escape(k) for k in sorted(_VIEW_SYNONYMS, key=len, reverse=True)
     ) + r')(?![a-z\-])', re.I)
 
-# NR3D Bucket B only keeps "across from" <-> "opposite" to avoid OOD
-# ("ahead of", "in back of") and inanimate ("looking at") rewrites.
+# NR3D keeps only "across from" <-> "opposite" to avoid OOD rewrites.
 _NR3D_VIEW_SYNONYMS = {
     'across from': ['opposite'],
     'opposite': ['across from'],
@@ -228,20 +251,11 @@ _NR3D_VIEW_SYN_RE = re.compile(
         re.escape(k) for k in sorted(_NR3D_VIEW_SYNONYMS, key=len, reverse=True)
     ) + r')(?![a-z\-])', re.I)
 
-# "facing away from" is the opposite relation and "facing left/right" carries
-# handedness, so neither may be rewritten here.
+# Block "facing away/left/right" and non-prepositional "opposite".
 _VIEW_SYN_BLOCK_NEXT = {'facing': {'away', 'left', 'right'}}
-# "opposite" is a relation only when it takes a determiner ("opposite the bed");
-# "the opposite side / wall / corner" is a different construction.
 _VIEW_SYN_NEED_NEXT = {'opposite': {'the', 'a', 'an', 'this', 'that'}}
 
-# View-independent relations (bucket C). Only pairs that entail each other both
-# ways are listed: "near"/"close to" (weaker than "next to") and "above" (allows
-# a gap, unlike "on top of") would make the sentence disagree with the scene, so
-# they are deliberately absent. Counts are ScanRefer-train occurrences in bucket
-# C: next to 3106 / beside 200, under 946 / underneath 201 / beneath 72,
-# between 1558 / in between 375, in the corner of 378 / at the corner of 98,
-# on top of 652 / atop 42.
+# Mutually entailing view-independent relation paraphrases.
 _REL_SYNONYMS = {
     'next to': ['beside'],
     'beside': ['next to'],
@@ -256,9 +270,7 @@ _REL_SYNONYMS = {
     'atop': ['on top of'],
 }
 
-# Handedness phrases (bucket A), rewritten independently of the left/right word
-# swap. All four surface forms are attested (to the left of 3615, on the left
-# side of 675, on the left of 175; same on the right).
+# Chiral phrase paraphrases applied independently of left/right swaps.
 _CHIRAL_SYNONYMS = {
     'to the left of': ['on the left side of'],
     'on the left side of': ['to the left of'],
@@ -362,6 +374,7 @@ class Joint3DDataset(Dataset):
                  rel_synonym_prob=0.0,
                  bucket_b_d4_reflect=False,
                  bucket_c_exact_d4=False,
+                 anchored_d4=False,
                  scale_jitter=0.02,
                  color_aug_v2=False,
                  bbox_jitter=True,
@@ -387,6 +400,7 @@ class Joint3DDataset(Dataset):
         self.rel_synonym_prob = float(rel_synonym_prob)
         self.bucket_b_d4_reflect = bool(bucket_b_d4_reflect)
         self.bucket_c_exact_d4 = bool(bucket_c_exact_d4)
+        self.anchored_d4 = bool(anchored_d4)
         self.scale_jitter = float(scale_jitter)
         self.color_aug_v2 = bool(color_aug_v2)
         # Disable box jitter during dual-view runs so view alignment stays exact.
@@ -643,7 +657,6 @@ class Joint3DDataset(Dataset):
             mixed_names = sampled_classes
         return ' . '.join(mixed_names)
     
-    # BRIEF point cloud augmentation
     def _augment_small(self, pc, color, rng):
         """Small, view-independent perturbation, applied to *both* views.
 
@@ -687,18 +700,28 @@ class Joint3DDataset(Dataset):
             color -= self.mean_rgb
         return pc, color, augmentations
 
-    def _augment_dual(self, pc, rotate, mirror=False, mirror_x=False):
+    def _augment_dual(self, pc, rotate, mirror=False, mirror_x=False, d4_op=None):
         """Discrete transform that separates the augmented view from the clean one.
 
-        ``rotate`` is True only for bucket C: exactly 90/180/270 plus the two
-        reflections (or uniformly over the 7 non-identity D4 elements when
-        ``bucket_c_exact_d4`` is enabled). ``mirror_x`` is bucket B (view-dependent,
-        no handedness word; optionally all 4 D4 reflections when
-        ``bucket_b_d4_reflect`` is enabled) and ``mirror`` is bucket A, whose text
-        has already been swapped. No jitter of any kind lives here - the small
-        perturbations are applied to both views by ``_augment_small``.
+        When ``d4_op=(flip_x, theta_z)`` is provided (anchored Bucket A/B with
+        ``--anchored_d4``), that exact D4 group element is applied directly:
+        pure rotations keep handedness unchanged while reflections pair with
+        chirality-word swapping in Bucket A. Otherwise the default bucket A/B/C
+        behavior is preserved unchanged.
         """
         augmentations = {}
+        if d4_op is not None:
+            flip_x, theta_z = d4_op
+            if flip_x:
+                pc[:, 0] = -pc[:, 0]
+                if mirror:
+                    augmentations['chirality_flip'] = True
+                else:
+                    augmentations['yz_flip'] = True
+            augmentations['theta_z'] = float(theta_z)
+            pc[:, :3] = rot_z(pc[:, :3], float(theta_z))
+            return pc, augmentations
+
         if rotate:
             if self.bucket_c_exact_d4:
                 yz_flip, theta_z = _D4_NON_IDENTITY[np.random.randint(len(_D4_NON_IDENTITY))]
@@ -906,7 +929,7 @@ class Joint3DDataset(Dataset):
             color -= self.mean_rgb
         return pc, color, augmentations
 
-    def _get_pc(self, anno, scan, mirror=False):
+    def _get_pc(self, anno, scan, mirror=False, d4_op=None):
         """Return a point cloud representation of the current scene."""
         color = scan.color - self.mean_rgb if self.use_color else None
 
@@ -940,7 +963,8 @@ class Joint3DDataset(Dataset):
                 caption_norm = ' '.join(anno['utterance'].replace(',', ' ,').split())
                 is_bucket_b = (not rotate) and not _has_chirality_word(caption_norm)
                 pc, aug_dual = self._augment_dual(scan.pc, rotate, mirror,
-                                                  mirror_x=is_bucket_b)
+                                                  mirror_x=is_bucket_b,
+                                                  d4_op=d4_op)
                 augmentations.update(aug_dual)
             if self.augment and self.split == 'train':
                 scan.pc = pc
@@ -1162,7 +1186,6 @@ class Joint3DDataset(Dataset):
         """True when this item should be augmented (train split, view 1)."""
         return self.augment and self.split == 'train' and self._view_augment
 
-    # BRIEF data
     def __getitem__(self, index):
         """Build one sample.
 
@@ -1255,14 +1278,51 @@ class Joint3DDataset(Dataset):
                 ]
             anno['utterance'] = utterance
 
+        d4_op = None
         if self._augment_active and not self.standard_aug:
-            anno, mirror = self._chirality_mirror(anno)
-            anno_paraphrased, _ = self._view_synonym_rewrite(anno)
-            anno_paraphrased = self._rel_synonym_rewrite(anno_paraphrased)
+            caption_norm = ' '.join(anno['utterance'].replace(',', ' ,').split())
+            if (
+                self.anchored_d4
+                and anno['dataset'] in ('nr3d', 'scanrefer')
+                and not self._augment_nr3d(anno['utterance'])
+                and _has_explicit_anchor(caption_norm)
+            ):
+                flip_x, theta_z = _D4_NON_IDENTITY[np.random.randint(len(_D4_NON_IDENTITY))]
+                if _has_chirality_word(caption_norm):
+                    # Anchored Bucket A: swap left<->right ONLY for det=-1 reflections.
+                    if flip_x:
+                        new_caption, shifts = _swap_chirality_words(caption_norm)
+                        if shifts and self.mirror_chirality_prob > 0:
+                            anno_swapped = dict(anno)
+                            anno_swapped['utterance'] = new_caption
+                            anno_paraphrased = self._move_anno_spans(anno_swapped, shifts)
+                            mirror = True
+                            d4_op = (True, theta_z)
+                        else:
+                            # Cannot swap handedness: fall back to det=+1 pure rotation.
+                            flip_x, theta_z = _D4_PURE_ROTATIONS[np.random.randint(len(_D4_PURE_ROTATIONS))]
+                            anno_paraphrased = anno
+                            mirror = False
+                            d4_op = (False, theta_z)
+                    else:
+                        anno_paraphrased = anno
+                        mirror = False
+                        d4_op = (False, theta_z)
+                    anno_paraphrased = self._rel_synonym_rewrite(anno_paraphrased)
+                else:
+                    # Anchored Bucket B: all 7 non-identity D4 elements preserve semantics.
+                    mirror = False
+                    d4_op = (flip_x, theta_z)
+                    anno_paraphrased, _ = self._view_synonym_rewrite(anno)
+                    anno_paraphrased = self._rel_synonym_rewrite(anno_paraphrased)
+            else:
+                anno, mirror = self._chirality_mirror(anno)
+                anno_paraphrased, _ = self._view_synonym_rewrite(anno)
+                anno_paraphrased = self._rel_synonym_rewrite(anno_paraphrased)
         else:
             mirror, anno_paraphrased = False, anno
 
-        point_cloud, augmentations = self._get_pc(anno, scan, mirror)
+        point_cloud, augmentations = self._get_pc(anno, scan, mirror, d4_op=d4_op)
         anno = anno_paraphrased
 
         gt_bboxes, box_label_mask, point_instance_label, gt_masks = \

@@ -917,13 +917,13 @@ def _tokenize_with_roles(utterance, target_cat):
 
 def _draw_highlighted_sentence(
     ax, x0, y0, max_width_px, prefix, tagged_words,
-    fontsize=13.8, line_height=0.118, chirality_color='#155EEF',
+    fontsize=17.2, line_height=0.106, chirality_color='#155EEF',
     body_x=None, dry_run=False,
 ):
     """Render word-wrapped rich serif text with vertical alignment between rows."""
     fig = ax.figure
     renderer = fig.canvas.get_renderer()
-    space_w = 0.0115 * (fontsize / 13.5)
+    space_w = 0.0110 * (fontsize / 14.5)
     bbox_ax = ax.get_window_extent(renderer=renderer)
     ax_w_px = bbox_ax.width
     wrap_x = body_x if body_x is not None else x0
@@ -979,14 +979,14 @@ def _compose_figure(rendered_rows, cases, out_png, out_pdf):
     plt.rcParams['font.serif'] = ['Times New Roman', 'Liberation Serif', 'Nimbus Roman', 'STIXGeneral']
 
     n_rows = len(cases)
-    fig = plt.figure(figsize=(20.8, 3.25 * n_rows + 0.88), dpi=300, facecolor='white')
+    fig = plt.figure(figsize=(21.2, 3.35 * n_rows + 0.96), dpi=300, facecolor='white')
 
     # Grid: top header row + n_rows image/text rows
     gs = fig.add_gridspec(
         nrows=n_rows + 1,
         ncols=5,
-        height_ratios=[0.24] + [1.0] * n_rows,
-        width_ratios=[1.0, 1.0, 1.0, 1.0, 1.48],
+        height_ratios=[0.28] + [1.0] * n_rows,
+        width_ratios=[1.0, 1.0, 1.0, 1.0, 1.72],
         hspace=0.075,
         wspace=0.032,
         left=0.010, right=0.990, top=0.96, bottom=0.025,
@@ -1003,20 +1003,20 @@ def _compose_figure(rendered_rows, cases, out_png, out_pdf):
         ax_h.axis('off')
         ax_h.text(
             0.5, 0.25, title,
-            ha='center', va='bottom', fontsize=13.5, fontweight='bold',
+            ha='center', va='bottom', fontsize=17.0, fontweight='bold',
             fontfamily='serif', color='#111111', transform=ax_h.transAxes,
         )
 
     # Top-right legend with large, crisp 9-edge 3D wireframe cubes
     ax_leg = fig.add_subplot(gs[0, 4])
     ax_leg.set_aspect('equal')
-    ax_leg.set_xlim(0.0, 6.2)
-    ax_leg.set_ylim(0.0, 1.15)
+    ax_leg.set_xlim(0.0, 6.8)
+    ax_leg.set_ylim(0.0, 1.25)
     ax_leg.axis('off')
-    _draw_wireframe_cube_icon(ax_leg, 0.42, 0.46, 0.66, '#14A82E', lw=2.4)
-    ax_leg.text(1.02, 0.48, ': GT Box', va='center', ha='left', fontsize=14.8, fontfamily='serif', color='#111111')
-    _draw_wireframe_cube_icon(ax_leg, 2.75, 0.46, 0.66, '#E01B1B', lw=2.4)
-    ax_leg.text(3.35, 0.48, ': Pred Box', va='center', ha='left', fontsize=14.8, fontfamily='serif', color='#111111')
+    _draw_wireframe_cube_icon(ax_leg, 0.46, 0.50, 0.76, '#14A82E', lw=2.7)
+    ax_leg.text(1.12, 0.52, ': GT Box', va='center', ha='left', fontsize=18.5, fontfamily='serif', color='#111111')
+    _draw_wireframe_cube_icon(ax_leg, 3.20, 0.50, 0.76, '#E01B1B', lw=2.7)
+    ax_leg.text(3.86, 0.52, ': Pred Box', va='center', ha='left', fontsize=18.5, fontfamily='serif', color='#111111')
 
     text_axes = []
     for ri, (imgs, case) in enumerate(zip(rendered_rows, cases)):
@@ -1044,9 +1044,9 @@ def _compose_figure(rendered_rows, cases, out_png, out_pdf):
         orig_tags = _tokenize_with_roles(case['orig_utterance'], case['target_cat'])
         mirr_tags = _tokenize_with_roles(case['mirr_utterance'], case['target_cat'])
         n_words = len(orig_tags)
-        fsize = 13.8 if n_words > 20 else 15.0
-        lh = 0.118 if n_words > 20 else 0.135
-        para_gap = 0.068
+        fsize = 17.2 if n_words > 20 else 19.0
+        lh = 0.106 if n_words > 20 else 0.122
+        para_gap = 0.058 if n_words > 20 else 0.078
 
         # Measure width of "Original:" label so both Original and Mirror bodies share exact body_x
         t_lbl = ax_txt.text(
@@ -1071,7 +1071,7 @@ def _compose_figure(rendered_rows, cases, out_png, out_pdf):
             body_x=body_x, dry_run=True,
         )
         total_h = (n_orig_lines + n_mirr_lines) * lh + para_gap
-        y_start = min(max(0.50 + 0.50 * total_h, 0.72), 0.95)
+        y_start = min(max(0.50 + 0.50 * total_h, 0.72), 0.97)
 
         y_next, _ = _draw_highlighted_sentence(
             ax_txt, x_label, y_start, ax_w_px * 0.985,

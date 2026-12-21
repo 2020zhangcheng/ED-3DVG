@@ -41,6 +41,7 @@ VIEW_SYN_PROB=${VIEW_SYN_PROB:-1.0}
 REL_SYNONYM_PROB=${REL_SYNONYM_PROB:-0}
 BUCKET_B_D4_REFLECT=${BUCKET_B_D4_REFLECT:-0}
 BUCKET_C_EXACT_D4=${BUCKET_C_EXACT_D4:-0}
+ANCHORED_D4=${ANCHORED_D4:-0}
 SCALE_JITTER=${SCALE_JITTER:-0.02}
 COLOR_AUG_V2=${COLOR_AUG_V2:-0}
 
@@ -93,11 +94,12 @@ latest_ckpt() {
 
 mkdir -p ./logs
 log "stage=posttrain model=MCLN dataset=$DATASET devices=$CUDA_VISIBLE_DEVICES nproc=$NPROC batch/GPU=$BATCH_SIZE accum=$ACCUM_STEPS max_epoch=$MAX_EPOCH"
-log "exp=$EXP init_ckpt=${INIT_CKPT:-<none>} lr=$LR/$LR_BACKBONE/$LR_TEXT decay@[$LR_DECAY_EPOCHS] cons=(lam=$CONSISTENCY_WEIGHT sched=$CONS_SCHEDULE box=$W_BOX_CONS sem=$W_ID_SEM)"
+log "exp=$EXP init_ckpt=${INIT_CKPT:-<none>} lr=$LR/$LR_BACKBONE/$LR_TEXT decay@[$LR_DECAY_EPOCHS] anchored_d4=$ANCHORED_D4 cons=(lam=$CONSISTENCY_WEIGHT sched=$CONS_SCHEDULE box=$W_BOX_CONS sem=$W_ID_SEM)"
 
 aug_args=(--scale_jitter "$SCALE_JITTER")
 [ "$BUCKET_B_D4_REFLECT" = "1" ] && aug_args+=(--bucket_b_d4_reflect)
 [ "$BUCKET_C_EXACT_D4" = "1" ] && aug_args+=(--bucket_c_exact_d4)
+[ "$ANCHORED_D4" = "1" ] && aug_args+=(--anchored_d4)
 [ "$COLOR_AUG_V2" = "1" ] && aug_args+=(--color_aug_v2)
 
 dual_args=(
