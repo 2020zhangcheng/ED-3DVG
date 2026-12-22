@@ -79,6 +79,8 @@ def parse_option():
     parser.add_argument('--rel_synonym_prob', type=float, default=0.0)
     parser.add_argument('--bucket_b_d4_reflect', action='store_true')
     parser.add_argument('--bucket_c_exact_d4', action='store_true')
+    parser.add_argument('--bucket_c_rot_jitter', type=float, default=0.0,
+                        help='uniform +/- degree jitter added to Bucket C 90-deg rotations')
     parser.add_argument('--anchored_d4', action='store_true',
                         help='unlock full 7 non-identity D4 transforms for explicitly anchored Bucket A/B utterances')
     parser.add_argument('--scale_jitter', type=float, default=0.02)

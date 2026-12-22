@@ -9,7 +9,6 @@ segmentator/
 __pycache__/
 *.pyc
 visualization/
-2020zhangcheng.github.io/
 assets/framework_assets/
 assets/nr3d_qualitative_5x5.png
 assets/symmetry_views_3x3.png

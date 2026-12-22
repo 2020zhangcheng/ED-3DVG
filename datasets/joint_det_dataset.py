@@ -374,6 +374,7 @@ class Joint3DDataset(Dataset):
                  rel_synonym_prob=0.0,
                  bucket_b_d4_reflect=False,
                  bucket_c_exact_d4=False,
+                 bucket_c_rot_jitter=0.0,
                  anchored_d4=False,
                  scale_jitter=0.02,
                  color_aug_v2=False,
@@ -400,6 +401,7 @@ class Joint3DDataset(Dataset):
         self.rel_synonym_prob = float(rel_synonym_prob)
         self.bucket_b_d4_reflect = bool(bucket_b_d4_reflect)
         self.bucket_c_exact_d4 = bool(bucket_c_exact_d4)
+        self.bucket_c_rot_jitter = float(bucket_c_rot_jitter)
         self.anchored_d4 = bool(anchored_d4)
         self.scale_jitter = float(scale_jitter)
         self.color_aug_v2 = bool(color_aug_v2)
@@ -737,6 +739,10 @@ class Joint3DDataset(Dataset):
                 augmentations['xz_flip'] = np.random.random() > 0.5
                 if augmentations['xz_flip']:
                     pc[:, 1] = -pc[:, 1]
+            if self.bucket_c_rot_jitter > 0.0:
+                theta_z += float(np.random.uniform(
+                    -self.bucket_c_rot_jitter, self.bucket_c_rot_jitter
+                ))
         else:
             theta_z = 0.0
 
