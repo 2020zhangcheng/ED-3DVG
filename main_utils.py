@@ -45,11 +45,8 @@ def parse_option():
     # Model
     parser.add_argument('--num_target', type=int, default=256,
                         help='Proposal number')
-    parser.add_argument('--sampling', default='kps', type=str,
-                        help='Query points sampling method (kps, fps)')
 
     # Transformer
-    parser.add_argument('--num_encoder_layers', default=3, type=int)
     parser.add_argument('--num_decoder_layers', default=6, type=int)
     parser.add_argument('--self_position_embedding', default='loc_learned',
                         type=str, help='(none, xyz_learned, loc_learned)')
@@ -76,15 +73,7 @@ def parse_option():
     parser.add_argument('--wo_obj_name', default='None')
     parser.add_argument('--mirror_chirality_prob', type=float, default=0.0)
     parser.add_argument('--view_synonym_prob', type=float, default=0.0)
-    parser.add_argument('--rel_synonym_prob', type=float, default=0.0)
-    parser.add_argument('--bucket_b_d4_reflect', action='store_true')
-    parser.add_argument('--bucket_c_exact_d4', action='store_true')
-    parser.add_argument('--bucket_c_rot_jitter', type=float, default=0.0,
-                        help='uniform +/- degree jitter added to Bucket C 90-deg rotations')
-    parser.add_argument('--anchored_d4', action='store_true',
-                        help='unlock full 7 non-identity D4 transforms for explicitly anchored Bucket A/B utterances')
     parser.add_argument('--scale_jitter', type=float, default=0.02)
-    parser.add_argument('--color_aug_v2', action='store_true')
     parser.add_argument('--standard_aug', action='store_true',
                         help='use official MCLN/EDA single-view augmentation without dual-view bucket transforms')
 
@@ -125,12 +114,9 @@ def parse_option():
                         help='for step scheduler. decay rate for lr')
     parser.add_argument('--clip_norm', default=0.1, type=float,
                         help='gradient clipping max norm')
-    parser.add_argument('--bn_momentum', type=float, default=0.1)
     parser.add_argument('--syncbn', action='store_true')
     parser.add_argument('--warmup-epoch', type=int, default=-1)
     parser.add_argument('--warmup-multiplier', type=int, default=100)
-    parser.add_argument('--frozen', action='store_true')
-    parser.add_argument('--small_lr',  default=False,action='store_true')
 
     # AMP / gradient accumulation / resume
     parser.add_argument('--amp', action='store_true', help='automatic mixed precision')
@@ -159,7 +145,6 @@ def parse_option():
     parser.add_argument('--eval', default=False, action='store_true')
     parser.add_argument('--eval_train', action='store_true')
     parser.add_argument('--pp_checkpoint', default=None)
-    parser.add_argument('--reduce_lr', action='store_true')
 
     args, _ = parser.parse_known_args()
 
@@ -609,88 +594,29 @@ class BaseTrainTester:
     @staticmethod
     def get_optimizer(args, model):
         """Initialize optimizer."""
-        if args.frozen:
-            print("-------------------------------frozen backbone parameters------------------------------------")
-            for n, p in model.named_parameters():
-                if "backbone_net" in n or "text_encoder" in n:
-                    p.requires_grad = False
-                else:
-                    p.requires_grad = True
-            param_dicts = [
-                {
-                    "params": [
-                        p for n, p in model.named_parameters()
-                        if "backbone_net" not in n
-                        and "text_encoder" not in n
-                        and p.requires_grad
-                    ]
-                },
-                {
-                    "params": [],
-                    "lr": args.lr_backbone
-                },
-                {
-                    "params": [],
-                    "lr": args.text_encoder_lr
-                }
-            ]
-        elif args.small_lr:
-            param_dicts = [
-                {
-                    "params": [
-                        p for n, p in model.named_parameters()
-                        if "x_mask" in n or "x_query" in n or "seed_decoder" in n
-                    ],
-                    "lr": args.lr
-                },
-                {
-                    "params": [
-                        p for n, p in model.named_parameters()
-                        if "backbone_net" not in n and "text_encoder" not in n 
-                        and "x_mask" not in n and "x_query" not in n and "seed_decoder" not in n
-                        and p.requires_grad
-                    ],
-                    "lr": args.lr * 0.01
-                },
-                {
-                    "params": [
-                        p for n, p in model.named_parameters()
-                        if "backbone_net" in n and p.requires_grad
-                    ],
-                    "lr": args.lr_backbone * 0.01
-                },
-                {
-                    "params": [
-                        p for n, p in model.named_parameters()
-                        if "text_encoder" in n and p.requires_grad
-                    ],
-                    "lr": args.text_encoder_lr * 0.01
-                }
-            ]
-        else:
-            param_dicts = [
-                {
-                    "params": [
-                        p for n, p in model.named_parameters()
-                        if "backbone_net" not in n and "text_encoder" not in n
-                        and p.requires_grad
-                    ]
-                },
-                {
-                    "params": [
-                        p for n, p in model.named_parameters()
-                        if "backbone_net" in n and p.requires_grad
-                    ],
-                    "lr": args.lr_backbone
-                },
-                {
-                    "params": [
-                        p for n, p in model.named_parameters()
-                        if "text_encoder" in n and p.requires_grad
-                    ],
-                    "lr": args.text_encoder_lr
-                }
-            ]
+        param_dicts = [
+            {
+                "params": [
+                    p for n, p in model.named_parameters()
+                    if "backbone_net" not in n and "text_encoder" not in n
+                    and p.requires_grad
+                ]
+            },
+            {
+                "params": [
+                    p for n, p in model.named_parameters()
+                    if "backbone_net" in n and p.requires_grad
+                ],
+                "lr": args.lr_backbone
+            },
+            {
+                "params": [
+                    p for n, p in model.named_parameters()
+                    if "text_encoder" in n and p.requires_grad
+                ],
+                "lr": args.text_encoder_lr
+            }
+        ]
         optimizer = optim.AdamW(param_dicts,
                                 lr=args.lr,
                                 weight_decay=args.weight_decay)

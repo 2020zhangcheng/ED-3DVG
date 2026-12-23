@@ -695,13 +695,6 @@ class SetCriterion(nn.Module):
         ])
         src_idx = torch.cat([src for (src, _) in indices])
         return batch_idx, src_idx
-
-    def _get_tgt_permutation_idx(self, indices):
-        batch_idx = torch.cat([
-            torch.full_like(tgt, i) for i, (_, tgt) in enumerate(indices)
-        ])
-        tgt_idx = torch.cat([tgt for (_, tgt) in indices])
-        return batch_idx, tgt_idx
     
     def get_loss(self, loss, outputs, targets, indices, num_boxes, auxi_indices, **kwargs):
         loss_map = {
@@ -722,15 +715,6 @@ class SetCriterion(nn.Module):
              targets: list of dicts, such that len(targets) == batch_size.
         """
         indices = self.matcher(outputs, targets)
-
-        auxi_target = [
-            {
-                "labels": targets[b]["labels"],
-                "boxes": targets[b]["auxi_box"],
-                "positive_map": targets[b]["auxi_entity_positive_map"]
-            }
-            for b in range(outputs["pred_boxes"].shape[0])
-        ]
         auxi_indices = None
 
         num_boxes = sum(len(inds[1]) for inds in indices)

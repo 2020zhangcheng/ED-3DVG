@@ -393,27 +393,6 @@ class VoxelSetAbstraction(nn.Module):
         point_bev_features = torch.cat(point_bev_features_list, dim=0)
         return point_bev_features
 
-    def sectorized_proposal_centric_sampling(self, roi_boxes, points):
-        """
-        Args:
-            roi_boxes: (M, 7 + C)
-            points: (N, 3)
-
-        Returns:
-            sampled_points: (N_out, 3)
-        """
-
-        sampled_points, _ = sample_points_with_roi(
-            rois=roi_boxes, points=points,
-            sample_radius_with_roi=self.model_cfg.SPC_SAMPLING.SAMPLE_RADIUS_WITH_ROI,
-            num_max_points_of_part=self.model_cfg.SPC_SAMPLING.get('NUM_POINTS_OF_EACH_SAMPLE_PART', 200000)
-        )
-        sampled_points = sector_fps(
-            points=sampled_points, num_sampled_points=self.model_cfg.NUM_KEYPOINTS,
-            num_sectors=self.model_cfg.SPC_SAMPLING.NUM_SECTORS
-        )
-        return sampled_points
-
     def get_sampled_points(self, batch_dict):
         """
         Args:
@@ -584,33 +563,6 @@ class VoxelSetAbstraction(nn.Module):
         point_features = self.vsa_point_feature_fusion(
             point_features.view(-1, point_features.shape[-1]))
         return point_features
-
-    def extract_point_features(self, batch_dict, point_xyz):
-        """Feature gathering for an arbitrary ``(B, S, 3)`` point set.
-
-        Reuses :meth:`aggregate_point_features`, i.e. the *same* voxel/BEV/raw
-        point branches and the *same* fusion layer as the 1024 seeds.  The
-        number of points ``S`` may differ from ``self.n_keypoints``.
-
-        Returns:
-            ``(B, S, self.n_output_features)``
-        """
-        if point_xyz.dim() != 3 or point_xyz.shape[-1] != 3:
-            raise ValueError(f'point_xyz must be (B, S, 3), got {tuple(point_xyz.shape)}')
-        batch_size, num_points = point_xyz.shape[0], point_xyz.shape[1]
-        if batch_size != batch_dict['batch_size']:
-            raise ValueError(
-                f'batch mismatch: point_xyz has {batch_size}, '
-                f'batch_dict has {batch_dict["batch_size"]}')
-        if num_points < 1:
-            raise ValueError('point_xyz must contain at least one point per batch item')
-
-        bs_idx = torch.arange(batch_size, device=point_xyz.device, dtype=point_xyz.dtype)
-        bs_idx = bs_idx.view(batch_size, 1, 1).expand(batch_size, num_points, 1)
-        keypoints = torch.cat([bs_idx, point_xyz.to(bs_idx.dtype)], dim=2).reshape(-1, 4).contiguous()
-
-        features = self.aggregate_point_features(batch_dict, keypoints)
-        return features.view(batch_size, num_points, -1)
 
     def forward(self, batch_dict):
         """

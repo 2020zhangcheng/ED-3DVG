@@ -98,13 +98,7 @@ class TrainTester(BaseTrainTester):
                 data_path=args.data_root,
                 mirror_chirality_prob=getattr(args, 'mirror_chirality_prob', 0.0),
                 view_synonym_prob=getattr(args, 'view_synonym_prob', 0.0),
-                rel_synonym_prob=getattr(args, 'rel_synonym_prob', 0.0),
-                bucket_b_d4_reflect=getattr(args, 'bucket_b_d4_reflect', False),
-                bucket_c_exact_d4=getattr(args, 'bucket_c_exact_d4', False),
-                bucket_c_rot_jitter=getattr(args, 'bucket_c_rot_jitter', 0.0),
-                anchored_d4=getattr(args, 'anchored_d4', False),
                 scale_jitter=getattr(args, 'scale_jitter', 0.02),
-                color_aug_v2=getattr(args, 'color_aug_v2', False),
                 bbox_jitter=not getattr(args, 'dual_view', False),
                 standard_aug=getattr(args, 'standard_aug', False),
                 **voxelizer_kwargs

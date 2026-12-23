@@ -12,8 +12,14 @@ cd "$(dirname "$0")/.." || exit 1
 
 DATASET=${DATASET:-scanrefer}
 case "$DATASET" in
-    scanrefer) DEFAULT_INIT_CKPT=./data/MCLN_ScanRefer_single.pth ;;
-    nr3d) DEFAULT_INIT_CKPT=./data/MCLN_NR3D_single.pth ;;
+    scanrefer)
+        DEFAULT_INIT_CKPT=./data/MCLN_ScanRefer_single.pth
+        DEFAULT_EMA_GATE_IOU=0.45
+        ;;
+    nr3d)
+        DEFAULT_INIT_CKPT=./data/MCLN_NR3D_single.pth
+        DEFAULT_EMA_GATE_IOU=0.35
+        ;;
     *) echo "Unsupported DATASET=$DATASET (use scanrefer or nr3d)" >&2; exit 1 ;;
 esac
 
@@ -29,21 +35,16 @@ VAL_FREQ=${VAL_FREQ:-1}
 PRINT_FREQ=${PRINT_FREQ:-100}
 BATCH_SIZE=${BATCH_SIZE:-8}
 ACCUM_STEPS=${ACCUM_STEPS:-1}
-MAX_EPOCH=${MAX_EPOCH:-6}
+MAX_EPOCH=${MAX_EPOCH:-10}
 LR=${LR:-1e-5}
-LR_BACKBONE=${LR_BACKBONE:-2e-5}
+LR_BACKBONE=${LR_BACKBONE:-5e-5}
 LR_TEXT=${LR_TEXT:-1e-6}
-LR_DECAY_EPOCHS=${LR_DECAY_EPOCHS:-"3 5"}
+LR_DECAY_EPOCHS=${LR_DECAY_EPOCHS:-"6 8"}
 LR_DECAY_RATE=${LR_DECAY_RATE:-0.1}
 
 MIRROR_PROB=${MIRROR_PROB:-1.0}
 VIEW_SYN_PROB=${VIEW_SYN_PROB:-1.0}
-REL_SYNONYM_PROB=${REL_SYNONYM_PROB:-0}
-BUCKET_B_D4_REFLECT=${BUCKET_B_D4_REFLECT:-0}
-BUCKET_C_EXACT_D4=${BUCKET_C_EXACT_D4:-0}
-ANCHORED_D4=${ANCHORED_D4:-0}
 SCALE_JITTER=${SCALE_JITTER:-0.02}
-COLOR_AUG_V2=${COLOR_AUG_V2:-0}
 
 CONSISTENCY_WEIGHT=${CONSISTENCY_WEIGHT:-1.0}
 W_BOX_CONS=${W_BOX_CONS:-1.0}
@@ -53,8 +54,8 @@ POS_THR=${POS_THR:-0.5}
 NEG_THR=${NEG_THR:-0.25}
 CONS_WARMUP_FRAC=${CONS_WARMUP_FRAC:-0.15}
 CONS_SCHEDULE=${CONS_SCHEDULE:-cosine}
-EMA_DECAY=${EMA_DECAY:-0.998}
-EMA_GATE_IOU=${EMA_GATE_IOU:-0.5}
+EMA_DECAY=${EMA_DECAY:-0.9985}
+EMA_GATE_IOU=${EMA_GATE_IOU:-$DEFAULT_EMA_GATE_IOU}
 
 MAX_RESTARTS=${MAX_RESTARTS:-20}
 RESTART_DELAY=${RESTART_DELAY:-30}
@@ -94,13 +95,9 @@ latest_ckpt() {
 
 mkdir -p ./logs
 log "stage=posttrain model=MCLN dataset=$DATASET devices=$CUDA_VISIBLE_DEVICES nproc=$NPROC batch/GPU=$BATCH_SIZE accum=$ACCUM_STEPS max_epoch=$MAX_EPOCH"
-log "exp=$EXP init_ckpt=${INIT_CKPT:-<none>} lr=$LR/$LR_BACKBONE/$LR_TEXT decay@[$LR_DECAY_EPOCHS] anchored_d4=$ANCHORED_D4 cons=(lam=$CONSISTENCY_WEIGHT sched=$CONS_SCHEDULE box=$W_BOX_CONS sem=$W_ID_SEM)"
+log "exp=$EXP init_ckpt=${INIT_CKPT:-<none>} lr=$LR/$LR_BACKBONE/$LR_TEXT decay@[$LR_DECAY_EPOCHS] cons=(lam=$CONSISTENCY_WEIGHT sched=$CONS_SCHEDULE box=$W_BOX_CONS sem=$W_ID_SEM)"
 
 aug_args=(--scale_jitter "$SCALE_JITTER")
-[ "$BUCKET_B_D4_REFLECT" = "1" ] && aug_args+=(--bucket_b_d4_reflect)
-[ "$BUCKET_C_EXACT_D4" = "1" ] && aug_args+=(--bucket_c_exact_d4)
-[ "$ANCHORED_D4" = "1" ] && aug_args+=(--anchored_d4)
-[ "$COLOR_AUG_V2" = "1" ] && aug_args+=(--color_aug_v2)
 
 dual_args=(
     --dual_view --consistency_weight "$CONSISTENCY_WEIGHT"
@@ -155,7 +152,6 @@ while :; do
         --lr_decay_epochs "${DECAY_EPOCHS[@]}" --lr_decay_rate "$LR_DECAY_RATE" \
         --mirror_chirality_prob "$MIRROR_PROB" \
         --view_synonym_prob "$VIEW_SYN_PROB" \
-        --rel_synonym_prob "$REL_SYNONYM_PROB" \
         "${aug_args[@]+"${aug_args[@]}"}" \
         "${dual_args[@]}" \
         --self_attend \

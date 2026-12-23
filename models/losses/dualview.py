@@ -88,22 +88,6 @@ def _evaluator_pos_scores(end_points, prefix='last_', detach=True):
     return scores.detach() if detach else scores
 
 
-def _evaluator_sem_scores(end_points, prefix='last_', detach=True):
-    """Contrastive Sem query scores matching GroundingEvaluator (tokens always detached)."""
-    q_key = f'{prefix}proj_queries'
-    if q_key not in end_points or 'proj_tokens' not in end_points:
-        return None
-    signed_w = _signed_token_weights(end_points)
-    pq = end_points[q_key]
-    if detach:
-        pq = pq.detach()
-    pt = end_points['proj_tokens'].detach().float()
-    sem_logits = torch.matmul(pq.float(), pt.transpose(-1, -2)) / 0.07
-    sem_probs = F.softmax(sem_logits, dim=-1)
-    scores = _aggregate_signed_probs(sem_probs, signed_w)
-    return scores.detach() if detach else scores
-
-
 def _outside_margin(scores, q0, out_mask):
     """Margin between matched target ``q0`` and hardest external query (IoU < neg_thr)."""
     b_arange = torch.arange(scores.shape[0], device=scores.device)

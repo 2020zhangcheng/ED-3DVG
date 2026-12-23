@@ -41,22 +41,6 @@ class ScanNetMappings:
         """
         return self.idx_to_semantic_cls_dict[str(semantic_idx)]
 
-    def semantic_cls_to_idx(self, semantic_cls):
-        """
-        Return class index given class name.
-
-        {'wall': '1', 'floor': '2'}
-        """
-        return self.semantic_cls_to_idx_dict[str(semantic_cls)]
-
-    def instance_cls_to_semantic_cls(self, instance_cls):
-        """
-        Return super-class name given class name.
-
-        {'air hockey table': 'table', 'airplane': 'otherprop'}
-        """
-        return self.instance_cls_to_semantic_cls_dict[str(instance_cls)]
-
     def get_axis_alignment_matrix(self, scan_id):
         """
         Return axis alignment matrix givenscan id.
@@ -177,13 +161,6 @@ class Scan:
                 obj_list.append(self.three_d_objects[o])
         self.three_d_objects = obj_list
 
-    def instance_occurrences(self):
-        """Retrun {instance_type: number of occurrences in the scan."""
-        res = defaultdict(int)
-        for o in self.three_d_objects:
-            res[o.instance_label] += 1
-        return res
-
     def align_to_axes(self, point_cloud):
         """Align the scan to xyz axes using its alignment matrix."""
         alignment_mat = self.mappings.get_axis_alignment_matrix(self.scan_id)
@@ -196,31 +173,9 @@ class Scan:
         """Get an object's point cloud."""
         return self.pc[self.three_d_objects[object_id]['points']]
 
-    def get_object_color(self, object_id):
-        """Get an object's color point cloud."""
-        return self.color[self.three_d_objects[object_id]['points']]
-
-    def get_object_normalized_pc(self, object_id):
-        """Get an object's normalized point cloud."""
-        return self._normalize_pc(
-            self.pc[self.three_d_objects[object_id]['points']]
-        )
-
-    def get_object_binarized_pc(self, object_id):
-        """Get an object's binarized point cloud."""
-        return self._binarize_pc(
-            len(self.pc), self.three_d_objects[object_id]['points']
-        )
-
     def get_object_instance_label(self, object_id):
         """Get an object's instance label (fine-grained)."""
         return self.three_d_objects[object_id]['instance_label']
-
-    def get_object_semantic_label(self, object_id):
-        """Get an object's semantic label (coarse-grained)."""
-        one_point = self.three_d_objects[object_id]['points'][0]
-        idx = self.semantic_label_idx[one_point]
-        return self.mappings.idx_to_semantic_cls(idx)
 
     def get_object_bbox(self, object_id):
         """Get an object's bounding box."""
@@ -257,15 +212,3 @@ class Scan:
         zmin = cz - lz / 2.0
         zmax = cz + lz / 2.0
         return np.array([xmin, ymin, zmin, xmax, ymax, zmax])
-
-    @staticmethod
-    def _box_cxcyczwhd_to_xyzxyz(x):
-        x_c, y_c, z_c, w, h, d = x
-        assert w > 0
-        assert h > 0
-        assert d > 0
-        b = [
-            x_c - 0.5 * w, y_c - 0.5 * h, z_c - 0.5 * d,
-            x_c + 0.5 * w, y_c + 0.5 * h, z_c + 0.5 * d
-        ]
-        return b

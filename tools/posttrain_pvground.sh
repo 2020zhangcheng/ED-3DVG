@@ -12,8 +12,16 @@ cd "$(dirname "$0")/.." || exit 1
 
 DATASET=${DATASET:-scanrefer}
 case "$DATASET" in
-    scanrefer) DEFAULT_INIT_CKPT=./data/PV-Ground_ScanRefer_single.pth ;;
-    nr3d) DEFAULT_INIT_CKPT=./data/PV-Ground_NR3D_single.pth ;;
+    scanrefer)
+        DEFAULT_INIT_CKPT=./data/PV-Ground_ScanRefer_single.pth
+        DEFAULT_BATCH_SIZE=8
+        DEFAULT_EMA_GATE_IOU=0.5
+        ;;
+    nr3d)
+        DEFAULT_INIT_CKPT=./data/PV-Ground_NR3D_single.pth
+        DEFAULT_BATCH_SIZE=10
+        DEFAULT_EMA_GATE_IOU=0.35
+        ;;
     *) echo "Unsupported DATASET=$DATASET (use scanrefer or nr3d)" >&2; exit 1 ;;
 esac
 
@@ -27,7 +35,7 @@ INIT_CKPT=${INIT_CKPT-$DEFAULT_INIT_CKPT}
 SAVE_FREQ=${SAVE_FREQ:-1}
 VAL_FREQ=${VAL_FREQ:-1}
 PRINT_FREQ=${PRINT_FREQ:-100}
-BATCH_SIZE=${BATCH_SIZE:-8}
+BATCH_SIZE=${BATCH_SIZE:-$DEFAULT_BATCH_SIZE}
 ACCUM_STEPS=${ACCUM_STEPS:-1}
 MAX_EPOCH=${MAX_EPOCH:-6}
 LR=${LR:-1e-5}
@@ -38,12 +46,7 @@ LR_DECAY_RATE=${LR_DECAY_RATE:-0.1}
 
 MIRROR_PROB=${MIRROR_PROB:-1.0}
 VIEW_SYN_PROB=${VIEW_SYN_PROB:-1.0}
-REL_SYNONYM_PROB=${REL_SYNONYM_PROB:-0}
-BUCKET_B_D4_REFLECT=${BUCKET_B_D4_REFLECT:-0}
-BUCKET_C_EXACT_D4=${BUCKET_C_EXACT_D4:-0}
-BUCKET_C_ROT_JITTER=${BUCKET_C_ROT_JITTER:-0}
 SCALE_JITTER=${SCALE_JITTER:-0.02}
-COLOR_AUG_V2=${COLOR_AUG_V2:-0}
 
 CONSISTENCY_WEIGHT=${CONSISTENCY_WEIGHT:-1.0}
 W_BOX_CONS=${W_BOX_CONS:-1.0}
@@ -54,7 +57,7 @@ NEG_THR=${NEG_THR:-0.25}
 CONS_WARMUP_FRAC=${CONS_WARMUP_FRAC:-0.15}
 CONS_SCHEDULE=${CONS_SCHEDULE:-cosine}
 EMA_DECAY=${EMA_DECAY:-0.998}
-EMA_GATE_IOU=${EMA_GATE_IOU:-0.5}
+EMA_GATE_IOU=${EMA_GATE_IOU:-$DEFAULT_EMA_GATE_IOU}
 
 MAX_RESTARTS=${MAX_RESTARTS:-20}
 RESTART_DELAY=${RESTART_DELAY:-30}
@@ -97,10 +100,6 @@ log "stage=posttrain model=PVGround dataset=$DATASET devices=$CUDA_VISIBLE_DEVIC
 log "exp=$EXP init_ckpt=${INIT_CKPT:-<none>} lr=$LR/$LR_BACKBONE/$LR_TEXT decay@[$LR_DECAY_EPOCHS] cons=(lam=$CONSISTENCY_WEIGHT sched=$CONS_SCHEDULE box=$W_BOX_CONS sem=$W_ID_SEM)"
 
 aug_args=(--scale_jitter "$SCALE_JITTER")
-[ "$BUCKET_B_D4_REFLECT" = "1" ] && aug_args+=(--bucket_b_d4_reflect)
-[ "$BUCKET_C_EXACT_D4" = "1" ] && aug_args+=(--bucket_c_exact_d4)
-[ "$BUCKET_C_ROT_JITTER" != "0" ] && aug_args+=(--bucket_c_rot_jitter "$BUCKET_C_ROT_JITTER")
-[ "$COLOR_AUG_V2" = "1" ] && aug_args+=(--color_aug_v2)
 
 dual_args=(
     --dual_view --consistency_weight "$CONSISTENCY_WEIGHT"
@@ -155,7 +154,6 @@ while :; do
         --lr_decay_epochs "${DECAY_EPOCHS[@]}" --lr_decay_rate "$LR_DECAY_RATE" \
         --mirror_chirality_prob "$MIRROR_PROB" \
         --view_synonym_prob "$VIEW_SYN_PROB" \
-        --rel_synonym_prob "$REL_SYNONYM_PROB" \
         "${aug_args[@]+"${aug_args[@]}"}" \
         "${dual_args[@]}" \
         --self_attend \
